@@ -4,12 +4,14 @@ import {
   useEffect,
   useRef,
   useState,
+  type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent,
   type ReactNode,
 } from 'react';
-import { Check, CircleAlert, Download, Film, LoaderCircle, Upload, X } from 'lucide-react';
+import { Check, CircleAlert, Download, Film, LoaderCircle, Radio, Upload, X } from 'lucide-react';
 import { formatBytes, formatSeconds, formatTime } from '@/lib/captions';
+import { LIVE_WINDOW_OPTIONS } from '@/lib/live';
 import { UPLOAD_FORMAT_ERROR, UPLOAD_LIMIT_HINT } from '@/lib/upload';
 import type { ExportUiState, UploadUiState } from '@/lib/client/ui-state';
 
@@ -225,6 +227,211 @@ export function UploadModal({ state, onClose, onRetry }: UploadModalProps) {
           </p>
         </>
       )}
+    </ModalShell>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Live capture modal                                                  */
+/* ------------------------------------------------------------------ */
+
+interface LiveModalProps {
+  open: boolean;
+  connecting: boolean;
+  error?: string | null;
+  windowSeconds: number;
+  onWindowChange: (seconds: number) => void;
+  onStart: (request: { kind: 'twitch' | 'url'; value: string; autoClip: boolean }) => void;
+  onClose: () => void;
+}
+
+export function LiveModal({
+  open,
+  connecting,
+  error,
+  windowSeconds,
+  onWindowChange,
+  onStart,
+  onClose,
+}: LiveModalProps) {
+  const [mode, setMode] = useState<'twitch' | 'url'>('twitch');
+  const [url, setUrl] = useState('');
+  const [autoClip, setAutoClip] = useState(true);
+
+  useEffect(() => {
+    if (open) {
+      setMode('twitch');
+      setUrl('');
+      setAutoClip(true);
+    }
+  }, [open]);
+
+  if (!open) return null;
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (connecting || !url.trim()) return;
+    onStart({ kind: mode, value: url, autoClip });
+  };
+
+  return (
+    <ModalShell
+      labelledBy="live-modal-title"
+      className="modal live-modal"
+      onClose={onClose}
+      closeOnBackdrop={!connecting}
+      focusKey={connecting ? 'connecting' : 'idle'}
+    >
+      <div className="modal-top">
+        <span className={`modal-icon${error ? ' is-error' : ''}`}>
+          <Radio size={23} aria-hidden="true" />
+        </span>
+        <button
+          type="button"
+          className="icon-btn modal-close"
+          onClick={onClose}
+          aria-label={connecting ? 'Cancel live connection' : 'Close live dialog'}
+        >
+          <X size={18} aria-hidden="true" />
+        </button>
+      </div>
+
+      <span className="modal-kicker">Live capture</span>
+      <h2 className="modal-title" id="live-modal-title">
+        {connecting
+          ? 'Tuning in to the stream.'
+          : mode === 'twitch'
+            ? 'Watch Twitch. Clip it live.'
+            : 'Clip the stream while it runs.'}
+      </h2>
+      <p className="modal-copy">
+        {mode === 'twitch'
+          ? 'Enter a Twitch channel. The stream plays inside Clutch, and Clutch cuts clips while it keeps running.'
+          : 'Paste a live stream URL. Clutch keeps the last few seconds ready, so you can cut a vertical clip the moment something happens. The stream keeps running.'}
+      </p>
+
+      <form className="live-form" onSubmit={handleSubmit}>
+        <div className="segmented live-source-tabs" role="group" aria-label="Live stream source">
+          <button
+            type="button"
+            className={`segment${mode === 'twitch' ? ' is-active' : ''}`}
+            aria-pressed={mode === 'twitch'}
+            disabled={connecting}
+            onClick={() => setMode('twitch')}
+          >
+            Twitch channel
+          </button>
+          <button
+            type="button"
+            className={`segment${mode === 'url' ? ' is-active' : ''}`}
+            aria-pressed={mode === 'url'}
+            disabled={connecting}
+            onClick={() => setMode('url')}
+          >
+            Stream URL
+          </button>
+        </div>
+
+        <div className="live-field">
+          <label className="field-label" htmlFor="live-url">
+            {mode === 'twitch' ? 'Twitch channel or link' : 'Live stream URL'}
+          </label>
+          <input
+            id="live-url"
+            className="text-input live-url-input"
+            type="text"
+            inputMode={mode === 'twitch' ? 'text' : 'url'}
+            autoComplete="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            value={url}
+            disabled={connecting}
+            onChange={(event) => setUrl(event.target.value)}
+            placeholder={
+              mode === 'twitch' ? 'shroud or https://twitch.tv/shroud' : 'https://example.com/live/stream.m3u8'
+            }
+          />
+          <p className="live-help">
+            {mode === 'twitch'
+              ? 'Type a channel name or paste a twitch.tv link. The official Twitch player opens in Clutch.'
+              : 'HLS playlist (.m3u8), RTMP URL, or another live stream URL that FFmpeg can open.'}
+          </p>
+        </div>
+
+        <div className="live-auto-row">
+          <div className="live-window-copy">
+            <span className="field-label">Auto-clip while I watch</span>
+            <span className="live-help">
+              Clutch cuts a clip by itself when the stream gets loud, and at least every 40 seconds.
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoClip}
+            aria-label="Auto-clip while I watch"
+            className={`switch${autoClip ? ' is-on' : ''}`}
+            disabled={connecting}
+            onClick={() => setAutoClip((previous) => !previous)}
+          >
+            <span aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="live-window-row">
+          <div className="live-window-copy">
+            <span className="field-label">Capture window</span>
+            <span className="live-help">How much recent stream each clip keeps.</span>
+          </div>
+          <div className="segmented live-window" role="group" aria-label="Capture window">
+            {LIVE_WINDOW_OPTIONS.map((seconds) => (
+              <button
+                key={seconds}
+                type="button"
+                className={`segment${windowSeconds === seconds ? ' is-active' : ''}`}
+                aria-pressed={windowSeconds === seconds}
+                disabled={connecting}
+                onClick={() => onWindowChange(seconds)}
+              >
+                {seconds}s
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {error && (
+          <p className="live-error" role="alert">
+            <CircleAlert size={15} aria-hidden="true" />
+            <span>{error}</span>
+          </p>
+        )}
+
+        {connecting && (
+          <div className="progress-block live-progress">
+            <div className="progress-track" role="progressbar" aria-label="Live stream connection progress">
+              <span className="is-indeterminate" />
+            </div>
+            <div className="progress-meta">
+              <span>Connecting to live stream…</span>
+              <span>Up to 25 seconds</span>
+            </div>
+          </div>
+        )}
+
+        <div className="modal-actions">
+          <button type="submit" className="btn btn-primary" disabled={connecting || !url.trim()}>
+            {connecting ? (
+              <LoaderCircle size={16} className="spin" aria-hidden="true" />
+            ) : (
+              <Radio size={16} aria-hidden="true" />
+            )}
+            <span>{connecting ? 'Connecting…' : mode === 'twitch' ? 'Watch & clip' : 'Go live'}</span>
+          </button>
+          <button type="button" className="btn btn-quiet" onClick={onClose}>
+            {connecting ? 'Cancel' : 'Close'}
+          </button>
+        </div>
+      </form>
     </ModalShell>
   );
 }

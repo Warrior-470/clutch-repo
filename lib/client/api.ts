@@ -1,4 +1,10 @@
-import type { AnalysisResult, ExportRequest, UploadResponse } from '@/lib/types';
+import type {
+  AnalysisResult,
+  ExportRequest,
+  LiveCaptureResponse,
+  LiveSessionInfo,
+  UploadResponse,
+} from '@/lib/types';
 
 const UPLOAD_TIMEOUT_MS = 20 * 60_000;
 
@@ -127,4 +133,98 @@ export function discardUpload(uploadId: string): void {
     method: 'DELETE',
     keepalive: true,
   }).catch(() => {});
+}
+
+export interface StartLiveInput {
+  url?: string;
+  twitch?: string;
+  autoClip?: boolean;
+  windowSeconds?: number;
+}
+
+export async function startLiveStream(
+  input: StartLiveInput,
+  signal: AbortSignal,
+): Promise<LiveSessionInfo> {
+  const response = await fetch('/api/live/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(await responseError(response, 'Could not connect to this live stream.'));
+  }
+  const data = (await response.json()) as LiveSessionInfo;
+  if (!data || typeof data.id !== 'string') {
+    throw new Error('Could not read the live stream response. Try again.');
+  }
+  return data;
+}
+
+export async function getLiveStatus(
+  id: string,
+  signal?: AbortSignal,
+): Promise<LiveSessionInfo> {
+  const response = await fetch(`/api/live/status?id=${encodeURIComponent(id)}`, {
+    method: 'GET',
+    cache: 'no-store',
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(await responseError(response, 'Could not read the live stream status.'));
+  }
+  return (await response.json()) as LiveSessionInfo;
+}
+
+export async function captureLiveClip(
+  id: string,
+  seconds: number,
+): Promise<LiveCaptureResponse> {
+  const response = await fetch('/api/live/capture', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, seconds }),
+    signal: AbortSignal.timeout(180_000),
+  });
+  if (!response.ok) {
+    throw new Error(await responseError(response, 'Could not cut this live moment. Try again.'));
+  }
+  const data = (await response.json()) as LiveCaptureResponse;
+  if (!data || typeof data.uploadId !== 'string' || typeof data.videoUrl !== 'string') {
+    throw new Error('Could not read the captured live clip. Try again.');
+  }
+  return data;
+}
+
+export async function setLiveAuto(
+  id: string,
+  options: { enabled?: boolean; windowSeconds?: number },
+): Promise<LiveSessionInfo> {
+  const response = await fetch('/api/live/auto', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, ...options }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!response.ok) {
+    throw new Error(await responseError(response, 'Could not change auto-clip. Try again.'));
+  }
+  const data = (await response.json()) as LiveSessionInfo;
+  if (!data || typeof data.id !== 'string') {
+    throw new Error('Could not read the live stream response. Try again.');
+  }
+  return data;
+}
+
+export async function stopLiveStream(id: string): Promise<void> {
+  const response = await fetch('/api/live/stop', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id }),
+    keepalive: true,
+  });
+  if (!response.ok && response.status !== 404) {
+    throw new Error(await responseError(response, 'Could not stop the live stream.'));
+  }
 }

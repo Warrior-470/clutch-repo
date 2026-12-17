@@ -1,14 +1,17 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
-import { CircleAlert, RotateCcw, Scissors, Upload, X } from 'lucide-react';
+import { CircleAlert, Radio, RotateCcw, Scissors, Upload, X } from 'lucide-react';
 import ClipPreview from './ClipPreview';
 import ClipSettings from './ClipSettings';
+import LiveBar from './LiveBar';
 import MomentsList from './MomentsList';
 import Timeline, { type TimelineClip } from './Timeline';
-import { ExportModal, UploadModal } from './Modals';
+import TwitchWatch from './TwitchWatch';
+import { ExportModal, LiveModal, UploadModal } from './Modals';
 import { useClipExport } from '@/lib/client/useClipExport';
 import { useClipPlayback } from '@/lib/client/useClipPlayback';
+import { useLiveCapture } from '@/lib/client/useLiveCapture';
 import { useStreamImport } from '@/lib/client/useStreamImport';
 import { demoMoments, demoSource } from '@/lib/demo';
 import { clampNumber, formatClipLength, formatTime } from '@/lib/captions';
@@ -26,6 +29,14 @@ import { UPLOAD_ACCEPT } from '@/lib/upload';
 
 const FIRST_MOMENT = demoMoments[0];
 const INITIAL_TIME = FIRST_MOMENT.start + Math.min(2.2, (FIRST_MOMENT.end - FIRST_MOMENT.start) * 0.25);
+
+interface AutoClipEntry {
+  uploadId: string;
+  label: string;
+  score: number;
+  source: StreamSource;
+  moments: Moment[];
+}
 
 function momentStartTime(range: ClipRange): number {
   return range.start + Math.min(2.2, (range.end - range.start) * 0.25);
@@ -47,6 +58,8 @@ export default function Studio() {
   const [focusX, setFocusX] = useState(0.5);
   const [captionsOn, setCaptionsOn] = useState(true);
   const [noticeDismissed, setNoticeDismissed] = useState(false);
+  const [liveModalOpen, setLiveModalOpen] = useState(false);
+  const [autoHistory, setAutoHistory] = useState<AutoClipEntry[]>([]);
   const [toast, setToast] = useState<{ id: number; message: string } | null>(null);
 
   const pageRef = useRef<HTMLDivElement>(null);
@@ -171,13 +184,69 @@ export default function Studio() {
 
   const { exportState, runExport, retryExport, closeExportModal } = useClipExport(showToast);
 
+  const handleLiveStarted = useCallback(() => {
+    setLiveModalOpen(false);
+    setAutoHistory([]);
+  }, []);
+
+  const handleAutoCaptured = useCallback(
+    (nextSource: StreamSource, nextMoments: Moment[]) => {
+      applyAnalysis(nextSource, nextMoments);
+      const uploadId = nextSource.uploadId;
+      if (!uploadId) return;
+      const label = nextSource.title.replace(/^Auto clip\s*/i, '').trim() || 'Auto';
+      setAutoHistory((previous) => [
+        {
+          uploadId,
+          label,
+          score: nextMoments[0]?.score ?? 0,
+          source: nextSource,
+          moments: nextMoments,
+        },
+        ...previous.filter((entry) => entry.uploadId !== uploadId),
+      ].slice(0, 6));
+    },
+    [applyAnalysis],
+  );
+
+  const loadAutoClip = useCallback(
+    (uploadId: string) => {
+      const entry = autoHistory.find((item) => item.uploadId === uploadId);
+      if (!entry) return;
+      applyAnalysis(entry.source, entry.moments);
+    },
+    [autoHistory, applyAnalysis],
+  );
+
+  const {
+    session: liveSession,
+    starting: liveStarting,
+    startError: liveStartError,
+    capturing: liveCapturing,
+    stopping: liveStopping,
+    windowSeconds: liveWindowSeconds,
+    startLive,
+    cancelStart,
+    stopLive,
+    captureLive,
+    toggleAutoClip,
+    setWindowSeconds: setLiveWindowSeconds,
+  } = useLiveCapture({
+    currentUploadId: source.uploadId,
+    onCaptured: applyAnalysis,
+    onAutoCaptured: handleAutoCaptured,
+    onStarted: handleLiveStarted,
+    onToast: showToast,
+  });
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
   }, []);
 
-  const modalOpen = uploadState.phase !== 'idle' || exportState.phase !== 'idle';
+  const modalOpen =
+    uploadState.phase !== 'idle' || exportState.phase !== 'idle' || liveModalOpen;
 
   // While a dialog is open the page behind it is inert. Playback pauses, the
   // body cannot scroll, and focus returns to the control that opened the dialog.
@@ -323,6 +392,25 @@ export default function Studio() {
     void startUpload(file);
   };
 
+  const openLiveModal = useCallback(() => {
+    const active = document.activeElement;
+    modalOpenerRef.current =
+      active instanceof HTMLElement && active !== document.body ? active : importButtonRef.current;
+    setLiveModalOpen(true);
+  }, []);
+
+  const closeLiveModal = useCallback(() => {
+    cancelStart();
+    setLiveModalOpen(false);
+  }, [cancelStart]);
+
+  const handleStartLive = useCallback(
+    (request: { kind: 'twitch' | 'url'; value: string; autoClip: boolean }) => {
+      void startLive(request);
+    },
+    [startLive],
+  );
+
   const retryUpload = useCallback(() => {
     closeUpload();
     openFilePicker();
@@ -412,6 +500,17 @@ export default function Studio() {
                   <RotateCcw size={14} aria-hidden="true" /> Demo stream
                 </button>
               )}
+              {!liveSession && (
+                <button
+                  type="button"
+                  className="btn btn-ghost live-open-btn"
+                  onClick={openLiveModal}
+                  aria-label="Go live"
+                >
+                  <Radio size={16} aria-hidden="true" />
+                  <span className="live-open-label">Go live</span>
+                </button>
+              )}
               <button
                 ref={importButtonRef}
                 type="button"
@@ -438,7 +537,9 @@ export default function Studio() {
             <div className="hero-copy">
               <div className="eyebrow">
                 <span className="eyebrow-dot" aria-hidden="true" />
-                <span>{source.kind === 'demo' ? 'Demo VOD' : 'Uploaded VOD'}</span>
+                <span>
+                  {source.kind === 'demo' ? 'Demo VOD' : source.live ? 'Live capture' : 'Uploaded VOD'}
+                </span>
                 <span className="eyebrow-sep">·</span>
                 <span>{formatTime(source.duration)} stream</span>
                 <span className="eyebrow-sep">·</span>
@@ -472,6 +573,29 @@ export default function Studio() {
             </div>
           </section>
 
+          {liveSession && (
+            <LiveBar
+              session={liveSession}
+              windowSeconds={liveWindowSeconds}
+              capturing={liveCapturing}
+              stopping={liveStopping}
+              autoClips={autoHistory.map(({ uploadId, label, score }) => ({ uploadId, label, score }))}
+              activeUploadId={source.uploadId}
+              onWindowChange={setLiveWindowSeconds}
+              onCapture={() => void captureLive()}
+              onStop={() => void stopLive()}
+              onToggleAuto={() => void toggleAutoClip()}
+              onSelectAutoClip={loadAutoClip}
+            />
+          )}
+
+          {liveSession?.source === 'twitch' && liveSession.twitchChannel && (
+            <TwitchWatch
+              channel={liveSession.twitchChannel}
+              streamTitle={liveSession.streamTitle}
+            />
+          )}
+
           {noticeVisible && (
             <div className="notice" role="status">
               <CircleAlert size={17} aria-hidden="true" />
@@ -490,7 +614,7 @@ export default function Studio() {
           )}
 
           <section
-            className={`workspace${noticeVisible ? ' has-notice' : ''}`}
+            className={`workspace${noticeVisible ? ' has-notice' : ''}${liveSession ? ' has-live' : ''}`}
             aria-label="Highlight workspace"
           >
             <MomentsList
@@ -571,6 +695,15 @@ export default function Studio() {
 
       <UploadModal state={uploadState} onClose={closeUpload} onRetry={retryUpload} />
       <ExportModal state={exportState} onClose={closeExportModal} onRetry={retryExport} />
+      <LiveModal
+        open={liveModalOpen}
+        connecting={liveStarting}
+        error={liveStartError}
+        windowSeconds={liveWindowSeconds}
+        onWindowChange={setLiveWindowSeconds}
+        onStart={handleStartLive}
+        onClose={closeLiveModal}
+      />
 
       {toast && (
         <div className="toast" role="status" key={toast.id}>

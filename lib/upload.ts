@@ -17,6 +17,18 @@ const MIME_EXT: Record<string, string> = {
   'video/x-matroska': 'mkv',
 };
 
+const EXT_MIME: Record<string, string> = {
+  mp4: 'video/mp4',
+  mov: 'video/quicktime',
+  m4v: 'video/x-m4v',
+  webm: 'video/webm',
+  mkv: 'video/x-matroska',
+};
+
+export function mimeForExtension(ext: string): string {
+  return EXT_MIME[ext.toLowerCase()] ?? 'application/octet-stream';
+}
+
 export function isUploadExtension(ext: string): boolean {
   return (UPLOAD_EXTENSIONS as readonly string[]).includes(ext);
 }

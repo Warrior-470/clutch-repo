@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { randomUUID } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { mkdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -20,6 +20,7 @@ import {
   isUploadId,
   MAX_UPLOAD_BYTES,
   MAX_UPLOAD_MB,
+  mimeForExtension,
   UPLOAD_FORMAT_ERROR,
 } from '@/lib/upload';
 
@@ -141,6 +142,76 @@ export async function POST(req: NextRequest) {
     console.error('[upload] probe failed', error);
     return jsonError('Could not read that video. Try an MP4 (H.264) file.', 422);
   }
+}
+
+export async function GET(req: NextRequest) {
+  const id = req.nextUrl.searchParams.get('id');
+  if (!isUploadId(id)) return jsonError('Invalid upload id.', 400);
+  const videoPath = await readUpload(id);
+  if (!videoPath) return jsonError('This upload has expired. Import the stream again.', 404);
+
+  let data: Buffer;
+  try {
+    data = await readFile(videoPath);
+  } catch {
+    return jsonError('This upload has expired. Import the stream again.', 404);
+  }
+  if (data.length === 0) return jsonError('This upload is empty.', 404);
+
+  const type = mimeForExtension(path.extname(videoPath).slice(1));
+  const baseHeaders: Record<string, string> = {
+    'Content-Type': type,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+    'Content-Disposition': 'inline',
+  };
+
+  const rangeHeader = req.headers.get('range');
+  if (rangeHeader) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+    if (!match || (match[1] === '' && match[2] === '')) {
+      return new Response(null, {
+        status: 416,
+        headers: { 'Content-Range': `bytes */${data.length}` },
+      });
+    }
+    let start: number;
+    let end: number;
+    if (match[1] === '') {
+      const suffix = Number(match[2]);
+      if (!Number.isFinite(suffix) || suffix <= 0) {
+        return new Response(null, {
+          status: 416,
+          headers: { 'Content-Range': `bytes */${data.length}` },
+        });
+      }
+      start = Math.max(0, data.length - suffix);
+      end = data.length - 1;
+    } else {
+      start = Number(match[1]);
+      end = match[2] === '' ? data.length - 1 : Math.min(data.length - 1, Number(match[2]));
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start >= data.length || end < start) {
+        return new Response(null, {
+          status: 416,
+          headers: { 'Content-Range': `bytes */${data.length}` },
+        });
+      }
+    }
+    const chunk = data.subarray(start, end + 1);
+    return new Response(new Uint8Array(chunk), {
+      status: 206,
+      headers: {
+        ...baseHeaders,
+        'Content-Range': `bytes ${start}-${end}/${data.length}`,
+        'Content-Length': String(chunk.length),
+      },
+    });
+  }
+
+  return new Response(new Uint8Array(data), {
+    status: 200,
+    headers: { ...baseHeaders, 'Content-Length': String(data.length) },
+  });
 }
 
 export async function DELETE(req: NextRequest) {

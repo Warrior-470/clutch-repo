@@ -1,6 +1,7 @@
 export type CaptionStyleId = 'punch' | 'clean' | 'flare';
 export type FrameLayout = 'crop' | 'blur';
 export type SourceKind = 'demo' | 'upload';
+export type LiveSessionStatus = 'connecting' | 'live' | 'ended' | 'error';
 
 export interface Cue {
   /** Stream time in seconds. */
@@ -58,6 +59,44 @@ export interface StreamSource {
   evenSplit: boolean;
   notice?: string;
   energy: number[];
+  /** True when this source was cut from a live stream. */
+  live?: boolean;
+}
+
+export interface LiveClipInfo {
+  uploadId: string;
+  title: string;
+  duration: number;
+  videoUrl: string;
+  createdAt: number;
+}
+
+export interface LiveSessionInfo {
+  id: string;
+  title: string;
+  status: LiveSessionStatus;
+  bufferedSeconds: number;
+  ready: boolean;
+  error?: string;
+  /** Where the stream comes from: a Twitch channel or a pasted URL. */
+  source?: 'url' | 'twitch';
+  /** Twitch channel login when the stream comes from Twitch. */
+  twitchChannel?: string;
+  /** Title of the live Twitch stream, when known. */
+  streamTitle?: string;
+  /** True while Clutch waits to reconnect to a dropped Twitch stream. */
+  reconnecting?: boolean;
+  /** True while Clutch cuts clips by itself. */
+  autoClip?: boolean;
+  /** Clips cut by auto-clip during this session, oldest first. */
+  autoClips?: LiveClipInfo[];
+}
+
+export interface LiveCaptureResponse {
+  uploadId: string;
+  title: string;
+  duration: number;
+  videoUrl: string;
 }
 
 export interface ClipRange {

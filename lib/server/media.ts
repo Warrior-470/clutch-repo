@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { chmodSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { clampNumber } from '@/lib/captions';
@@ -22,6 +23,26 @@ export function getFfprobePath(): string {
   const resolved = require('ffprobe-static') as { path?: string } | string;
   const bin = typeof resolved === 'string' ? resolved : resolved.path;
   if (!bin) throw new Error('ffprobe binary is not available.');
+  return bin;
+}
+
+/**
+ * Some FFmpeg builds cannot read MPEG-TS, which HLS live streams use. Live
+ * ingest and capture use this build, while file exports keep using FFmpeg static.
+ */
+export function getLiveFfmpegPath(): string {
+  if (process.env.FFMPEG_LIVE_PATH) return process.env.FFMPEG_LIVE_PATH;
+  if (process.env.FFMPEG_PATH) return process.env.FFMPEG_PATH;
+  const resolved = require('@ffmpeg-installer/ffmpeg') as { path?: string } | string;
+  const bin = typeof resolved === 'string' ? resolved : resolved.path;
+  if (!bin) throw new Error('Live FFmpeg binary is not available.');
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(bin, 0o755);
+    } catch {
+      // The binary may already be executable on a read-only install.
+    }
+  }
   return bin;
 }
 
