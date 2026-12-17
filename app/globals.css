@@ -2732,7 +2732,7 @@ p {
   }
 
   .topbar.has-upload .topbar-right {
-    gap: 6px;
+    gap: 8px;
   }
 
   .topbar.has-upload .brand-word {
@@ -2742,6 +2742,14 @@ p {
   .topbar-right .btn-light {
     padding: 0 11px;
     font-size: 12px;
+  }
+
+  .moments-panel {
+    max-height: none;
+  }
+
+  .moments-list {
+    overflow-y: visible;
   }
 
   .hero-title {
@@ -2781,12 +2789,12 @@ p {
   }
 
   .topbar.has-upload .topbar-right {
-    gap: 5px;
+    gap: 8px;
   }
 
   .topbar.has-upload .topbar-right .btn {
     gap: 5px;
-    padding: 0 8px;
+    padding: 0 7px;
     font-size: 11.5px;
   }
 }
@@ -2797,9 +2805,25 @@ p {
     min-height: 44px;
   }
 
+  .brand {
+    min-width: 44px;
+  }
+
   .btn,
   .segment {
     min-height: 44px;
+  }
+
+  .text-input {
+    height: 44px;
+  }
+
+  .segmented {
+    gap: 8px;
+  }
+
+  .moments-list {
+    gap: 8px;
   }
 
   .icon-btn,
@@ -2807,6 +2831,56 @@ p {
   .notice-close {
     width: 44px;
     height: 44px;
+  }
+
+  /* Enlarge the switch's hit box without changing its 36×21 visual track. */
+  .switch,
+  .switch.is-on {
+    width: 44px;
+    height: 44px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  .switch::after {
+    content: none;
+  }
+
+  .switch::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    right: 0;
+    width: 36px;
+    height: 21px;
+    border: 1px solid var(--line-strong);
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.06);
+    transform: translateY(-50%);
+    transition: background 0.18s ease, border-color 0.18s ease;
+  }
+
+  .switch.is-on::before {
+    border-color: rgba(215, 255, 63, 0.9);
+    background: rgba(215, 255, 63, 0.9);
+  }
+
+  .switch span {
+    left: 12px;
+  }
+
+  /* Keep the 4px track while giving the range input a 44px touch area. */
+  .player-scrub,
+  .slider-row input[type='range'],
+  .trim-row input[type='range'] {
+    height: 44px;
+    background: linear-gradient(
+        to right,
+        var(--lime) 0 var(--fill, 50%),
+        rgba(255, 255, 255, 0.13) var(--fill, 50%) 100%
+      )
+      center / 100% 4px no-repeat;
   }
 }
 
