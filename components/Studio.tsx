@@ -386,7 +386,7 @@ export default function Studio() {
       <div className="bg-glow bg-glow-two" aria-hidden="true" />
 
       <div className="app-page" ref={pageRef}>
-        <header className="topbar">
+        <header className={`topbar${source.kind === 'upload' ? ' has-upload' : ''}`}>
           <div className="topbar-inner">
             <a
               className="brand"

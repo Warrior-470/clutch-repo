@@ -216,6 +216,7 @@ p {
 
 .brand {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 10px;
   min-width: 0;
@@ -2681,6 +2682,7 @@ p {
   .settings-scroll {
     display: flex;
     flex-direction: column;
+    align-items: stretch;
   }
 
   .pulse-grid {
@@ -2725,6 +2727,18 @@ p {
 }
 
 @media (max-width: 480px) {
+  .topbar.has-upload .topbar-inner {
+    gap: 8px;
+  }
+
+  .topbar.has-upload .topbar-right {
+    gap: 6px;
+  }
+
+  .topbar.has-upload .brand-word {
+    display: none;
+  }
+
   .topbar-right .btn-light {
     padding: 0 11px;
     font-size: 12px;
@@ -2757,6 +2771,23 @@ p {
 
   .timeline-bars {
     gap: 1px;
+  }
+}
+
+@media (max-width: 360px) {
+  .topbar.has-upload .topbar-inner {
+    gap: 6px;
+    padding: 0 10px;
+  }
+
+  .topbar.has-upload .topbar-right {
+    gap: 5px;
+  }
+
+  .topbar.has-upload .topbar-right .btn {
+    gap: 5px;
+    padding: 0 8px;
+    font-size: 11.5px;
   }
 }
 
