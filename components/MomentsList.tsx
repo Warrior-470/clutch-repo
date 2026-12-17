@@ -31,7 +31,7 @@ export default function MomentsList({ moments, selectedId, onSelect, basis }: Mo
         </span>
       </div>
 
-      <div className="moments-list" role="listbox" aria-label="Ranked moments">
+      <div className="moments-list" role="group" aria-label="Ranked moments">
         {moments.map((moment, index) => {
           const selected = moment.id === selectedId;
           const ringStyle = { '--score': `${Math.round(moment.score * 3.6)}deg` } as CSSProperties;
@@ -39,8 +39,7 @@ export default function MomentsList({ moments, selectedId, onSelect, basis }: Mo
             <button
               key={moment.id}
               type="button"
-              role="option"
-              aria-selected={selected}
+              aria-current={selected ? 'true' : undefined}
               className={`moment-card${selected ? ' is-selected' : ''}`}
               onClick={() => onSelect(moment.id)}
             >

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ExportRequest } from '@/lib/types';
 import { renderClip } from '@/lib/client/api';
-import type { ExportUiState } from '@/components/Modals';
+import type { ExportUiState } from '@/lib/client/ui-state';
 
 const IDLE: ExportUiState = { phase: 'idle', title: '' };
 

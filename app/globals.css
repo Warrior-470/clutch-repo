@@ -53,7 +53,7 @@
   --line-strong: rgba(255, 255, 255, 0.14);
   --text: #f4f2ec;
   --muted: #989da6;
-  --muted-2: #70757e;
+  --muted-2: #82878f;
   --lime: #d7ff3f;
   --lime-ink: #0c1100;
   --coral: #ff6a45;
@@ -64,7 +64,7 @@
   --font-caption: 'Anton', Impact, 'Arial Narrow', sans-serif;
   --font-caption-clean: 'Archivo Black', 'Manrope', ui-sans-serif, sans-serif;
   --shadow-card: 0 24px 60px -34px rgba(0, 0, 0, 0.95), inset 0 1px 0 rgba(255, 255, 255, 0.035);
-  --pw: clamp(236px, 27.5vh, 296px);
+  --pw-base: clamp(236px, 27.5vh, 296px);
 }
 
 * {
@@ -569,12 +569,21 @@ p {
 /* ------------------------------------------------------------------ */
 
 .workspace {
+  --workspace-min: 560px;
+  --workspace-offset: 228px;
   display: grid;
   grid-template-columns: 334px minmax(0, 1fr) 344px;
+  grid-template-rows: minmax(0, 1fr);
   align-items: stretch;
   gap: 18px;
-  height: clamp(672px, calc(100vh - 228px), 730px);
+  height: clamp(var(--workspace-min), calc(100vh - var(--workspace-offset)), 730px);
   margin-bottom: 18px;
+}
+
+/* A notice adds about 68px above the workspace; keep the export button on screen. */
+.workspace.has-notice {
+  --workspace-min: 480px;
+  --workspace-offset: 296px;
 }
 
 .card {
@@ -848,6 +857,7 @@ p {
 .stage-col {
   display: flex;
   min-width: 0;
+  min-height: 0;
 }
 
 .stage-card {
@@ -968,6 +978,7 @@ p {
 }
 
 .phone {
+  --pw: var(--pw-base);
   position: relative;
   z-index: 1;
   flex: none;
@@ -1627,6 +1638,13 @@ p {
   transition: background 0.18s ease, border-color 0.18s ease;
 }
 
+/* Larger tap area without changing the switch's visual size. */
+.switch::after {
+  content: '';
+  position: absolute;
+  inset: -12px -6px;
+}
+
 .switch span {
   position: absolute;
   top: 50%;
@@ -2140,6 +2158,10 @@ p {
   animation: modal-in 0.26s cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 
+.modal:focus {
+  outline: none;
+}
+
 .modal-top {
   display: flex;
   align-items: center;
@@ -2515,9 +2537,20 @@ p {
 /* Responsive                                                          */
 /* ------------------------------------------------------------------ */
 
+/* On the fixed-height desktop workspace, scale the phone down to fit the stage. */
+@media (min-width: 1101px) {
+  .stage-body {
+    container-type: size;
+  }
+
+  .phone {
+    --pw: min(var(--pw-base), calc(96cqh * 0.5625));
+  }
+}
+
 @media (max-width: 1280px) {
   :root {
-    --pw: clamp(236px, 27.5vh, 272px);
+    --pw-base: clamp(236px, 27.5vh, 272px);
   }
 
   .topbar-inner {
@@ -2551,6 +2584,7 @@ p {
 @media (max-width: 1100px) {
   .workspace {
     grid-template-columns: 300px minmax(0, 1fr);
+    grid-template-rows: none;
     height: auto;
   }
 
@@ -2723,6 +2757,25 @@ p {
 
   .timeline-bars {
     gap: 1px;
+  }
+}
+
+@media (pointer: coarse) {
+  .brand,
+  .link-btn {
+    min-height: 44px;
+  }
+
+  .btn,
+  .segment {
+    min-height: 44px;
+  }
+
+  .icon-btn,
+  .play-btn,
+  .notice-close {
+    width: 44px;
+    height: 44px;
   }
 }
 

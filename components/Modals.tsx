@@ -1,31 +1,20 @@
 'use client';
 
-import { useEffect, useState, type MouseEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+} from 'react';
 import { Check, CircleAlert, Download, Film, LoaderCircle, Upload, X } from 'lucide-react';
 import { formatBytes, formatSeconds, formatTime } from '@/lib/captions';
-import { UPLOAD_LIMIT_HINT, UPLOAD_FORMAT_ERROR } from '@/lib/upload';
+import { UPLOAD_FORMAT_ERROR, UPLOAD_LIMIT_HINT } from '@/lib/upload';
+import type { ExportUiState, UploadUiState } from '@/lib/client/ui-state';
 
-export type UploadPhase = 'idle' | 'uploading' | 'analyzing' | 'error';
-
-export interface UploadUiState {
-  phase: UploadPhase;
-  fileName?: string;
-  progress: number;
-  error?: string;
-}
-
-export type ExportPhase = 'idle' | 'working' | 'done' | 'error';
-
-export interface ExportUiState {
-  phase: ExportPhase;
-  title: string;
-  fileName?: string;
-  url?: string;
-  size?: number;
-  duration?: number;
-  hasCaptions?: boolean;
-  error?: string;
-}
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), video[controls], [tabindex]:not([tabindex="-1"])';
 
 function useElapsed(active: boolean): number {
   const [elapsed, setElapsed] = useState(0);
@@ -44,15 +33,94 @@ function useElapsed(active: boolean): number {
   return elapsed;
 }
 
-function useEscape(active: boolean, onEscape: () => void) {
+interface ModalShellProps {
+  labelledBy: string;
+  role?: 'dialog' | 'alertdialog';
+  className: string;
+  /** Omit to keep Escape and backdrop clicks disabled while work is in progress. */
+  onClose?: () => void;
+  closeOnBackdrop?: boolean;
+  focusKey?: string;
+  children: ReactNode;
+}
+
+/**
+ * Shared dialog shell: moves focus inside, traps Tab, closes on Escape and
+ * optional backdrop click. The page behind it is made inert by the parent.
+ */
+function ModalShell({
+  labelledBy,
+  role = 'dialog',
+  className,
+  onClose,
+  closeOnBackdrop = false,
+  focusKey,
+  children,
+}: ModalShellProps) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
-    if (!active) return;
+    dialogRef.current?.focus({ preventScroll: true });
+  }, [focusKey]);
+
+  useEffect(() => {
+    if (!onClose) return;
     const handler = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onEscape();
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+      }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [active, onEscape]);
+  }, [onClose]);
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'Tab') return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const items = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+      (element) => element.getClientRects().length > 0,
+    );
+    if (items.length === 0) {
+      event.preventDefault();
+      dialog.focus();
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    if (active === dialog || !dialog.contains(active)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    } else if (event.shiftKey && active === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && active === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
+  const handleBackdrop = (event: MouseEvent<HTMLDivElement>) => {
+    if (closeOnBackdrop && onClose && event.target === event.currentTarget) onClose();
+  };
+
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={handleBackdrop}>
+      <div
+        ref={dialogRef}
+        className={className}
+        role={role}
+        aria-modal="true"
+        aria-labelledby={labelledBy}
+        tabIndex={-1}
+        onKeyDown={handleKeyDown}
+      >
+        {children}
+      </div>
+    </div>
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -70,99 +138,94 @@ export function UploadModal({ state, onClose, onRetry }: UploadModalProps) {
   const uploading = state.phase === 'uploading';
   const analyzing = state.phase === 'analyzing';
   const failed = state.phase === 'error';
-  const visible = state.phase !== 'idle';
   const elapsed = useElapsed(analyzing);
 
-  useEscape(visible, onClose);
-  if (!visible) return null;
+  if (state.phase === 'idle') return null;
 
   const percent = Math.round(state.progress * 100);
-  const onBackdrop = (event: MouseEvent<HTMLDivElement>) => {
-    if (failed && event.target === event.currentTarget) onClose();
-  };
 
   return (
-    <div className="modal-backdrop" role="presentation" onMouseDown={onBackdrop}>
-      <div
-        className={`modal upload-modal${failed ? ' is-error' : ''}`}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="upload-modal-title"
-      >
-        <div className="modal-top">
-          <span className={`modal-icon${failed ? ' is-error' : ''}`}>
-            {failed ? <CircleAlert size={23} aria-hidden="true" /> : <Upload size={23} aria-hidden="true" />}
-          </span>
-          <button
-            type="button"
-            className="icon-btn modal-close"
-            onClick={onClose}
-            aria-label={failed ? 'Close import dialog' : 'Cancel import'}
-          >
-            <X size={18} aria-hidden="true" />
-          </button>
-        </div>
-
-        {failed ? (
-          <>
-            <span className="modal-kicker">Import failed</span>
-            <h2 className="modal-title" id="upload-modal-title">
-              That stream didn&apos;t make it in.
-            </h2>
-            <p className="modal-copy">
-              {state.fileName ? <b>{state.fileName}</b> : 'The file'} could not be imported.{' '}
-              {state.error || UPLOAD_FORMAT_ERROR}
-            </p>
-            <div className="modal-actions">
-              <button type="button" className="btn btn-primary" onClick={onRetry}>
-                Choose another file
-              </button>
-              <button type="button" className="btn btn-quiet" onClick={onClose}>
-                Close
-              </button>
-            </div>
-          </>
-        ) : (
-          <>
-            <span className="modal-kicker">Import stream</span>
-            <h2 className="modal-title" id="upload-modal-title">
-              {uploading ? 'Sending your stream up.' : 'Finding the good parts.'}
-            </h2>
-            <p className="modal-copy">
-              {uploading
-                ? 'Keep this tab open while the file uploads. Big VODs can take a moment.'
-                : 'Clutch is reading the audio and scoring every stretch of the stream. Long streams can take a minute.'}
-            </p>
-
-            <div className="progress-block">
-              <div
-                className="progress-track"
-                role="progressbar"
-                aria-label="Import progress"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={uploading ? percent : undefined}
-              >
-                <span
-                  className={uploading ? '' : 'is-indeterminate'}
-                  style={uploading ? { width: `${Math.max(5, percent)}%` } : undefined}
-                />
-              </div>
-              <div className="progress-meta">
-                <span>{uploading ? `Uploading ${percent}%` : 'Analyzing audio…'}</span>
-                <span>{uploading ? UPLOAD_LIMIT_HINT : `${formatTime(elapsed)} elapsed`}</span>
-              </div>
-            </div>
-
-            <p className="modal-tip">
-              {analyzing && elapsed > 14
-                ? 'Long streams take a little longer. Almost there.'
-                : 'Tip: streams with clear reactions and commentary make the best clips.'}
-            </p>
-          </>
-        )}
+    <ModalShell
+      labelledBy="upload-modal-title"
+      role={failed ? 'alertdialog' : 'dialog'}
+      className={`modal upload-modal${failed ? ' is-error' : ''}`}
+      onClose={onClose}
+      closeOnBackdrop={failed}
+      focusKey={state.phase}
+    >
+      <div className="modal-top">
+        <span className={`modal-icon${failed ? ' is-error' : ''}`}>
+          {failed ? <CircleAlert size={23} aria-hidden="true" /> : <Upload size={23} aria-hidden="true" />}
+        </span>
+        <button
+          type="button"
+          className="icon-btn modal-close"
+          onClick={onClose}
+          aria-label={failed ? 'Close import dialog' : 'Cancel import'}
+        >
+          <X size={18} aria-hidden="true" />
+        </button>
       </div>
-    </div>
+
+      {failed ? (
+        <>
+          <span className="modal-kicker">Import failed</span>
+          <h2 className="modal-title" id="upload-modal-title">
+            That stream didn&apos;t make it in.
+          </h2>
+          <p className="modal-copy">
+            {state.fileName ? <b>{state.fileName}</b> : 'The file'} could not be imported.{' '}
+            {state.error || UPLOAD_FORMAT_ERROR}
+          </p>
+          <div className="modal-actions">
+            <button type="button" className="btn btn-primary" onClick={onRetry}>
+              Choose another file
+            </button>
+            <button type="button" className="btn btn-quiet" onClick={onClose}>
+              Close
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <span className="modal-kicker">Import stream</span>
+          <h2 className="modal-title" id="upload-modal-title">
+            {uploading ? 'Sending your stream up.' : 'Finding the good parts.'}
+          </h2>
+          <p className="modal-copy">
+            {uploading
+              ? 'Keep this tab open while the file uploads. Big VODs can take a moment.'
+              : 'Clutch is reading the audio and scoring every stretch of the stream. Long streams can take a minute.'}
+          </p>
+
+          <div className="progress-block">
+            <div
+              className="progress-track"
+              role="progressbar"
+              aria-label="Import progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={uploading ? percent : undefined}
+            >
+              <span
+                className={uploading ? '' : 'is-indeterminate'}
+                style={uploading ? { width: `${Math.max(5, percent)}%` } : undefined}
+              />
+            </div>
+            <div className="progress-meta">
+              <span>{uploading ? `Uploading ${percent}%` : 'Analyzing audio…'}</span>
+              <span>{uploading ? UPLOAD_LIMIT_HINT : `${formatTime(elapsed)} elapsed`}</span>
+            </div>
+          </div>
+
+          <p className="modal-tip">
+            {analyzing && elapsed > 14
+              ? 'Long streams take a little longer. Almost there.'
+              : 'Tip: streams with clear reactions and commentary make the best clips.'}
+          </p>
+        </>
+      )}
+    </ModalShell>
   );
 }
 
@@ -178,26 +241,33 @@ interface ExportModalProps {
 
 export function ExportModal({ state, onClose, onRetry }: ExportModalProps) {
   const working = state.phase === 'working';
-  const done = state.phase === 'done';
+  const done = state.phase === 'done' && Boolean(state.url);
   const failed = state.phase === 'error';
-  const visible = state.phase !== 'idle';
   const elapsed = useElapsed(working);
+
+  if (!working && !done && !failed) return null;
+
   const canClose = done || failed;
-
-  useEscape(canClose, onClose);
-  if (!visible) return null;
-
   const title = state.title || 'your clip';
   const hasCaptions = Boolean(state.hasCaptions);
-
-  const onBackdrop = (event: MouseEvent<HTMLDivElement>) => {
-    if (canClose && event.target === event.currentTarget) onClose();
-  };
+  const labelledBy = working
+    ? 'export-modal-title'
+    : done
+      ? 'export-done-title'
+      : 'export-error-title';
+  const className = done ? 'modal result-modal' : `modal export-modal${failed ? ' is-error' : ''}`;
 
   return (
-    <div className="modal-backdrop" role="presentation" onMouseDown={onBackdrop}>
+    <ModalShell
+      labelledBy={labelledBy}
+      role={failed ? 'alertdialog' : 'dialog'}
+      className={className}
+      onClose={canClose ? onClose : undefined}
+      closeOnBackdrop={canClose}
+      focusKey={state.phase}
+    >
       {working && (
-        <div className="modal export-modal" role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
+        <>
           <div className="modal-top">
             <span className="modal-icon is-lime">
               <LoaderCircle size={23} className="spin" aria-hidden="true" />
@@ -229,13 +299,13 @@ export function ExportModal({ state, onClose, onRetry }: ExportModalProps) {
           <p className="modal-tip">
             {elapsed > 16
               ? 'Still rendering. Longer clips take a little more time to encode.'
-              : 'A 15 second clip usually takes 10–40 seconds. The finished file downloads on its own.'}
+              : 'Most clips finish in under 30 seconds. The finished file downloads on its own.'}
           </p>
-        </div>
+        </>
       )}
 
       {done && state.url && (
-        <div className="modal result-modal" role="dialog" aria-modal="true" aria-labelledby="export-done-title">
+        <>
           <button
             type="button"
             className="icon-btn modal-close modal-close-abs"
@@ -289,16 +359,21 @@ export function ExportModal({ state, onClose, onRetry }: ExportModalProps) {
               </div>
             </div>
           </div>
-        </div>
+        </>
       )}
 
       {failed && (
-        <div className="modal export-modal is-error" role="alertdialog" aria-modal="true" aria-labelledby="export-error-title">
+        <>
           <div className="modal-top">
             <span className="modal-icon is-error">
               <CircleAlert size={23} aria-hidden="true" />
             </span>
-            <button type="button" className="icon-btn modal-close" onClick={onClose} aria-label="Close export dialog">
+            <button
+              type="button"
+              className="icon-btn modal-close"
+              onClick={onClose}
+              aria-label="Close export dialog"
+            >
               <X size={18} aria-hidden="true" />
             </button>
           </div>
@@ -315,8 +390,8 @@ export function ExportModal({ state, onClose, onRetry }: ExportModalProps) {
               Close
             </button>
           </div>
-        </div>
+        </>
       )}
-    </div>
+    </ModalShell>
   );
 }

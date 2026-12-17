@@ -211,7 +211,7 @@ export default function ClipPreview({
               <Play size={16} fill="currentColor" strokeWidth={0} aria-hidden="true" />
             )}
           </button>
-          <span className="player-time">{formatTime(absTime)}</span>
+          <span className="player-time">{formatTime(relTime)}</span>
           <input
             className="player-scrub"
             type="range"

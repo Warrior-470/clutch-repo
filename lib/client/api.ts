@@ -1,5 +1,7 @@
 import type { AnalysisResult, ExportRequest, UploadResponse } from '@/lib/types';
 
+const UPLOAD_TIMEOUT_MS = 20 * 60_000;
+
 function abortError(): DOMException {
   return new DOMException('The request was cancelled.', 'AbortError');
 }
@@ -25,9 +27,9 @@ async function responseError(response: Response, fallback: string): Promise<stri
 export function uploadStream(
   file: File,
   options: {
+    uploadId: string;
     signal: AbortSignal;
     onProgress: (progress: number) => void;
-    timeoutMs?: number;
   },
 ): Promise<UploadResponse> {
   return new Promise((resolve, reject) => {
@@ -49,7 +51,8 @@ export function uploadStream(
     xhr.open('POST', '/api/upload');
     xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
     xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
-    xhr.timeout = options.timeoutMs ?? 20 * 60_000;
+    xhr.setRequestHeader('X-Upload-Id', options.uploadId);
+    xhr.timeout = UPLOAD_TIMEOUT_MS;
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) options.onProgress(Math.min(1, event.loaded / event.total));
     };

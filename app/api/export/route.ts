@@ -75,9 +75,9 @@ export async function POST(req: NextRequest) {
   let sourcePath = DEMO_VIDEO_PATH;
 
   if (sourceKind === 'upload') {
-    const upload = await readUpload(request.uploadId);
-    if (!upload) return jsonError('This upload has expired. Import the stream again.', 404);
-    sourcePath = upload.videoPath;
+    const videoPath = await readUpload(request.uploadId);
+    if (!videoPath) return jsonError('This upload has expired. Import the stream again.', 404);
+    sourcePath = videoPath;
   }
 
   let info;

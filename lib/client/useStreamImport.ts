@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Moment, StreamSource } from '@/lib/types';
-import type { UploadUiState } from '@/components/Modals';
+import type { UploadUiState } from '@/lib/client/ui-state';
 import {
   MAX_UPLOAD_BYTES,
   MAX_UPLOAD_MB,
@@ -70,11 +70,15 @@ export function useStreamImport({
 
       const controller = new AbortController();
       controllerRef.current = controller;
-      let uploadedId: string | undefined;
+      // Send the id up front so a cancelled upload can be deleted even if the
+      // server finishes writing it after the browser has stopped listening.
+      const requestId = crypto.randomUUID();
+      let uploadedId: string | undefined = requestId;
       setUploadState({ phase: 'uploading', progress: 0, fileName: file.name });
 
       try {
         const uploaded = await uploadStream(file, {
+          uploadId: requestId,
           signal: controller.signal,
           onProgress: (progress) => {
             if (controllerRef.current === controller && !controller.signal.aborted) {

@@ -81,11 +81,10 @@ export async function POST(req: NextRequest) {
     return Response.json({ error: 'Invalid upload id.' }, { status: 400 });
   }
 
-  const upload = await readUpload(uploadId);
-  if (!upload) {
+  const videoPath = await readUpload(uploadId);
+  if (!videoPath) {
     return Response.json({ error: 'This upload has expired. Import the stream again.' }, { status: 404 });
   }
-  const { videoPath } = upload;
 
   let info;
   try {

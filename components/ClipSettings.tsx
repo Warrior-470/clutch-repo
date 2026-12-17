@@ -73,7 +73,6 @@ export default function ClipSettings({
 }: ClipSettingsProps) {
   const clipLength = Math.max(0.1, clipEnd - clipStart);
   const trimDirty = Math.abs(clipStart - moment.start) > 0.05 || Math.abs(clipEnd - moment.end) > 0.05;
-  const captionsActive = captionsOn && hasCues;
   const startPct = Math.min(100, Math.max(0, (clipStart / duration) * 100));
   const endPct = Math.min(100, Math.max(0, (clipEnd / duration) * 100));
   const focusPct = Math.round(focusX * 100);
@@ -178,9 +177,9 @@ export default function ClipSettings({
             <button
               type="button"
               role="switch"
-              aria-checked={captionsActive}
+              aria-checked={captionsOn}
               aria-label="Captions on or off"
-              className={`switch${captionsActive ? ' is-on' : ''}`}
+              className={`switch${captionsOn ? ' is-on' : ''}`}
               onClick={onToggleCaptions}
               disabled={!hasCues}
             >
@@ -299,7 +298,7 @@ export default function ClipSettings({
         <p className="export-note">
           <span>MP4</span> · 1080×1920 · 30 fps · {formatSeconds(clipLength)}
           <span className="export-note-sep">·</span>
-          {captionsActive ? 'captions on' : 'no captions'}
+          {captionsOn ? 'captions on' : 'no captions'}
         </p>
       </div>
     </aside>

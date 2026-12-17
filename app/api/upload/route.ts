@@ -6,7 +6,14 @@ import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { probeMedia, UPLOADS_DIR } from '@/lib/server/media';
-import { deleteUpload, pruneUploads } from '@/lib/server/uploads';
+import {
+  clearUploadCancelled,
+  deleteUpload,
+  isUploadCancelled,
+  markUploadCancelled,
+  pruneUploads,
+  readUpload,
+} from '@/lib/server/uploads';
 import { MAX_STREAM_SECONDS, type UploadResponse } from '@/lib/types';
 import {
   getUploadExtension,
@@ -26,6 +33,11 @@ function jsonError(message: string, status: number): Response {
 
 const TOO_LARGE_MESSAGE = `That file is larger than ${MAX_UPLOAD_MB} MB. Trim it or export a smaller VOD first.`;
 
+async function discardUploadFiles(id: string): Promise<void> {
+  await deleteUpload(id);
+  await clearUploadCancelled(id);
+}
+
 export async function POST(req: NextRequest) {
   let rawName = 'stream.mp4';
   try {
@@ -43,7 +55,8 @@ export async function POST(req: NextRequest) {
   if (declared > MAX_UPLOAD_BYTES) return jsonError(TOO_LARGE_MESSAGE, 413);
 
   await mkdir(UPLOADS_DIR, { recursive: true });
-  const id = randomUUID();
+  const requestedId = req.headers.get('x-upload-id');
+  const id = isUploadId(requestedId) ? requestedId : randomUUID();
   const filePath = path.join(UPLOADS_DIR, `${id}.${ext}`);
   let bytes = 0;
   let tooLarge = false;
@@ -74,14 +87,29 @@ export async function POST(req: NextRequest) {
     return jsonError('No video was received.', 400);
   }
 
+  // A cancelled upload can close the body early without raising an error.
+  // Drop the partial file instead of probing or storing it.
+  const cancelled = async () => req.signal.aborted || (await isUploadCancelled(id));
+  if ((await cancelled()) || (declared > 0 && bytes !== declared)) {
+    await discardUploadFiles(id);
+    if (declared > 0 && bytes !== declared) {
+      return jsonError('The upload stopped before it finished. Check your connection and try again.', 400);
+    }
+    return new Response(null, { status: 400 });
+  }
+
   try {
     const info = await probeMedia(filePath);
+    if (await cancelled()) {
+      await discardUploadFiles(id);
+      return new Response(null, { status: 400 });
+    }
     if (info.duration < 8) {
-      await deleteUpload(id);
+      await discardUploadFiles(id);
       return jsonError('That stream is too short. Use a clip of at least 8 seconds.', 422);
     }
     if (info.duration > MAX_STREAM_SECONDS) {
-      await deleteUpload(id);
+      await discardUploadFiles(id);
       return jsonError('That stream is longer than 60 minutes. Split it and import each part.', 422);
     }
 
@@ -93,12 +121,23 @@ export async function POST(req: NextRequest) {
         .trim()
         .slice(0, 64) || 'Untitled stream';
 
+    if (await cancelled()) {
+      await discardUploadFiles(id);
+      return new Response(null, { status: 400 });
+    }
+
     await writeFile(path.join(UPLOADS_DIR, `${id}.json`), JSON.stringify({ ext }), 'utf8');
+    // A cancel request can arrive while the metadata is being written.
+    if (await cancelled()) {
+      await discardUploadFiles(id);
+      return new Response(null, { status: 400 });
+    }
+    await clearUploadCancelled(id);
     await pruneUploads().catch(() => {});
     const result: UploadResponse = { uploadId: id, title };
     return Response.json(result);
   } catch (error) {
-    await deleteUpload(id);
+    await discardUploadFiles(id);
     console.error('[upload] probe failed', error);
     return jsonError('Could not read that video. Try an MP4 (H.264) file.', 422);
   }
@@ -107,6 +146,8 @@ export async function POST(req: NextRequest) {
 export async function DELETE(req: NextRequest) {
   const id = req.nextUrl.searchParams.get('id');
   if (!isUploadId(id)) return jsonError('Invalid upload id.', 400);
+  // If the upload is still in flight, leave a marker so it cleans up after itself.
+  if (!(await readUpload(id))) await markUploadCancelled(id);
   await deleteUpload(id);
   return new Response(null, { status: 204 });
 }
