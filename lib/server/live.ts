@@ -202,6 +202,32 @@ function readFileSyncSafe(filePath: string): string {
   }
 }
 
+/**
+ * Returns the mtime of the newest segment file, falling back to older runs if
+ * the active reader has not listed a file yet. Twitch ad segments have tiny
+ * CSV durations, so readSegments skips them; the watchdog must still count
+ * their files as reader progress.
+ */
+function newestSegmentMtime(session: LiveSession): number | null {
+  for (let runIndex = session.runs.length - 1; runIndex >= 0; runIndex--) {
+    const run = session.runs[runIndex];
+    const raw = readFileSyncSafe(run.listPath);
+    const lines = raw.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const parts = lines[i].trim().split(',');
+      if (parts.length !== 3) continue;
+      const name = safeSegmentName(parts[0]);
+      if (!name) continue;
+      try {
+        return statSync(path.join(run.dir, name)).mtimeMs;
+      } catch {
+        // The file may be removed by pruning while the list is read.
+      }
+    }
+  }
+  return null;
+}
+
 async function pruneSegments(session: LiveSession, segments: LiveSegment[]): Promise<LiveSegment[]> {
   if (segments.length === 0) return segments;
   const kept: LiveSegment[] = [];
@@ -500,16 +526,9 @@ async function tickTwitchWatchdog(): Promise<void> {
     if (session.reconnecting || session.reconnectTimer) continue;
     if (session.status !== 'live') continue;
     if (now - session.lastLaunchAt < TWITCH_STALL_MS) continue;
-    const segments = readSegments(session);
-    const newest = segments[segments.length - 1];
-    if (!newest) continue;
-    let mtime = 0;
-    try {
-      mtime = statSync(newest.file).mtimeMs;
-    } catch {
-      continue;
-    }
-    if (now - mtime > TWITCH_STALL_MS) {
+    const newestMtime = newestSegmentMtime(session);
+    if (newestMtime === null) continue;
+    if (now - newestMtime > TWITCH_STALL_MS) {
       handleTwitchDrop(session);
     }
   }
