@@ -485,9 +485,12 @@ function cuesForWindow(allCues: CueWithWeight[], start: number, end: number): Cu
 /* Main entry points                                                   */
 /* ------------------------------------------------------------------ */
 
-function targetCount(duration: number): number {
-  if (duration < 24) return 1;
-  return clampNumber(Math.round(duration / 150) + 3, 2, 6);
+function targetCount(duration: number, windowLength: number): number {
+  const requested = duration < 24 ? 1 : clampNumber(Math.round(duration / 150) + 3, 2, 6);
+  // Never ask for more moments than fit in the clip. A 24-30s live capture
+  // (the default window is 30s) would otherwise return near-duplicate moments.
+  const fits = Math.max(1, Math.floor(duration / Math.max(1, windowLength)));
+  return Math.min(requested, fits);
 }
 
 function targetLength(duration: number): number {
@@ -500,7 +503,7 @@ function targetLength(duration: number): number {
 function energyFallback(duration: number, energy: number[], step: number): Moment[] {
   const safeStep = step > 0 ? step : 0.5;
   const len = Math.min(duration, targetLength(duration));
-  const count = targetCount(duration);
+  const count = targetCount(duration, len);
   const chosen: Array<{ time: number; value: number }> = [];
   const low = energy.length ? Math.min(...energy) : 0.5;
   const high = energy.length ? Math.max(...energy) : 0.5;
@@ -582,13 +585,15 @@ export function findMoments(input: FindMomentsInput): Moment[] {
   const weighted = pairs.map((pair) => pair.word);
   const display = pairs.map((pair) => pair.show);
 
-  if (weighted.length < 10 || duration < 16) {
+  // Short live captures (15s window) still use their transcript cues; only a
+  // clip without enough speech falls back to loudness-only moments.
+  if (weighted.length < 10) {
     return energyFallback(duration, energy.length > 0 ? energy : new Array(8).fill(0.5), energyStep > 0 ? energyStep : 0.5);
   }
 
   const allCues = buildCues(weighted, display);
   const len = Math.min(duration, targetLength(duration));
-  const count = targetCount(duration);
+  const count = targetCount(duration, len);
   const stepSize = duration > 1200 ? 3 : 2;
   const candidates: WindowStats[] = [];
   const maxStart = Math.max(0, duration - len);
@@ -609,7 +614,9 @@ export function findMoments(input: FindMomentsInput): Moment[] {
 
   candidates.sort((a, b) => b.rankValue - a.rankValue);
   const chosen: WindowStats[] = [];
-  for (const maxOverlap of [0.38, 0.55, 0.75, 1]) {
+  // Keep moments distinct. If speech is sparse, return fewer moments instead
+  // of filling the list with near-duplicates.
+  for (const maxOverlap of [0.38, 0.55]) {
     for (const c of candidates) {
       if (chosen.length >= count) break;
       if (chosen.some((p) => p.start === c.start && p.end === c.end)) continue;
