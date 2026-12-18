@@ -50,6 +50,7 @@ interface LiveAutoState {
   lastSampleAt: number;
   lastCaptureAt: number;
   sampling: boolean;
+  cutting: boolean;
   clips: LiveClipInfo[];
 }
 
@@ -282,6 +283,7 @@ async function buildInfo(session: LiveSession): Promise<LiveSessionInfo> {
     streamTitle: session.streamTitle,
     reconnecting: session.reconnecting || Boolean(session.reconnectTimer),
     autoClip: session.auto.enabled,
+    autoCutting: session.auto.cutting,
     windowSeconds: session.auto.windowSeconds,
     autoClips: session.auto.clips.map((clip) => ({ ...clip })),
   };
@@ -700,6 +702,7 @@ export async function startLiveSession(input: StartLiveInput): Promise<LiveSessi
         lastSampleAt: 0,
         lastCaptureAt: 0,
         sampling: false,
+        cutting: false,
         clips: [],
       },
     };
@@ -1023,6 +1026,7 @@ async function tickAutoClip(session: LiveSession): Promise<void> {
 
     const previousLast = auto.lastCaptureAt;
     let clip: LiveCaptureResponse;
+    auto.cutting = true;
     try {
       clip = await captureLiveClip(session.id, auto.windowSeconds, { titlePrefix: 'Auto clip' });
     } catch (error) {
@@ -1034,6 +1038,8 @@ async function tickAutoClip(session: LiveSession): Promise<void> {
         );
       }
       return;
+    } finally {
+      auto.cutting = false;
     }
     auto.lastCaptureAt = Date.now();
     if (store().sessions.get(session.id) !== session) {

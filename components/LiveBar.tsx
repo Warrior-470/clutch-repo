@@ -47,7 +47,7 @@ function statusCopy(session: LiveSessionInfo): string {
   if (!session.ready) {
     return `Buffering ${formatTime(session.bufferedSeconds)} of ${LIVE_MIN_CAPTURE_SECONDS}s…`;
   }
-  return `Ready · ${formatTime(session.bufferedSeconds)} buffered${session.autoClip ? ' · Auto-clip on' : ''}`;
+  return `Ready · ${formatTime(session.bufferedSeconds)} buffered${session.autoClip ? ' · Auto-clip on' : ''}${session.autoCutting ? ' · Cutting auto clip…' : ''}`;
 }
 
 export default function LiveBar({
@@ -76,7 +76,8 @@ export default function LiveBar({
         : 'Live';
   const buffered = Math.max(0, Math.round(session.bufferedSeconds));
   const captureSeconds = Math.min(windowSeconds, Math.max(1, buffered));
-  const canCapture = session.ready && !capturing && !stopping && !failed;
+  const autoCutting = Boolean(session.autoCutting);
+  const canCapture = session.ready && !capturing && !stopping && !failed && !autoCutting;
   const progress = Math.min(
     100,
     Math.max(0, (session.bufferedSeconds / Math.max(1, windowSeconds)) * 100),
@@ -131,13 +132,18 @@ export default function LiveBar({
       <div className="live-bar-actions">
         <button
           type="button"
-          className={`btn btn-ghost live-auto-btn${autoOn ? ' is-active' : ''}`}
+          className={`btn btn-ghost live-auto-btn${autoOn || autoCutting ? ' is-active' : ''}`}
           onClick={onToggleAuto}
           disabled={capturing || stopping || failed}
           aria-pressed={autoOn}
+          aria-busy={autoCutting || undefined}
           title="Let Clutch cut clips while the stream runs"
         >
-          <Sparkles size={15} aria-hidden="true" />
+          {autoCutting ? (
+            <LoaderCircle size={15} className="spin" aria-hidden="true" />
+          ) : (
+            <Sparkles size={15} aria-hidden="true" />
+          )}
           <span>Auto-clip</span>
           <i className="live-auto-dot" aria-hidden="true" />
         </button>
@@ -147,15 +153,17 @@ export default function LiveBar({
           onClick={onCapture}
           disabled={!canCapture}
         >
-          {capturing ? (
+          {autoCutting || capturing ? (
             <LoaderCircle size={16} className="spin" aria-hidden="true" />
           ) : (
             <Scissors size={16} aria-hidden="true" />
           )}
           <span>
-            {capturing
-              ? `Capturing last ${formatLiveWindow(captureSeconds)}…`
-              : `Capture last ${formatLiveWindow(captureSeconds)}`}
+            {autoCutting
+              ? 'Auto-clipping…'
+              : capturing
+                ? `Capturing last ${formatLiveWindow(captureSeconds)}…`
+                : `Capture last ${formatLiveWindow(captureSeconds)}`}
           </span>
         </button>
         <button

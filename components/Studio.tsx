@@ -65,7 +65,9 @@ export default function Studio() {
   const [toast, setToast] = useState<{ id: number; message: string } | null>(null);
 
   const pageRef = useRef<HTMLDivElement>(null);
-  const editingSessionIdRef = useRef<string | null>(null);
+  // Set only while the Studio shows an unedited auto clip from this session.
+  // Manual captures, imports, and user edits clear it so auto clips stay in the list.
+  const autoReplaceSessionIdRef = useRef<string | null>(null);
   const importButtonRef = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const modalOpenerRef = useRef<HTMLElement | null>(null);
@@ -161,10 +163,15 @@ export default function Studio() {
   });
 
   const applyAnalysis = useCallback(
-    (nextSource: StreamSource, nextMoments: Moment[], sessionId: string | null = null) => {
+    (
+      nextSource: StreamSource,
+      nextMoments: Moment[],
+      sessionId: string | null = null,
+      autoReplaceable = false,
+    ) => {
       const top = nextMoments[0];
       const target = momentStartTime({ start: top.start, end: top.end });
-      editingSessionIdRef.current = sessionId;
+      autoReplaceSessionIdRef.current = autoReplaceable ? sessionId : null;
       setSource(nextSource);
       setMoments(nextMoments);
       setSelectedId(top.id);
@@ -180,6 +187,10 @@ export default function Studio() {
     [resetPlayback],
   );
 
+  const markClipEdited = useCallback(() => {
+    autoReplaceSessionIdRef.current = null;
+  }, []);
+
   const { uploadState, startUpload, closeUpload, leaveUpload } = useStreamImport({
     currentUploadId: source.uploadId,
     onImported: applyAnalysis,
@@ -194,8 +205,8 @@ export default function Studio() {
 
   const handleAutoCaptured = useCallback(
     (nextSource: StreamSource, nextMoments: Moment[], sessionId: string) => {
-      const shouldApply = editingSessionIdRef.current === sessionId;
-      if (shouldApply) applyAnalysis(nextSource, nextMoments, sessionId);
+      const shouldApply = autoReplaceSessionIdRef.current === sessionId;
+      if (shouldApply) applyAnalysis(nextSource, nextMoments, sessionId, true);
       const uploadId = nextSource.uploadId;
       if (!uploadId) return shouldApply;
       const label = nextSource.title.replace(/^Auto clip\s*/i, '').trim() || 'Auto';
@@ -219,7 +230,7 @@ export default function Studio() {
     (uploadId: string) => {
       const entry = autoHistory.find((item) => item.uploadId === uploadId);
       if (!entry) return;
-      applyAnalysis(entry.source, entry.moments, entry.sessionId);
+      applyAnalysis(entry.source, entry.moments, entry.sessionId, true);
     },
     [autoHistory, applyAnalysis],
   );
@@ -279,32 +290,53 @@ export default function Studio() {
       const next = moments.find((moment) => moment.id === id);
       if (!next) return;
       pausePlayback();
+      markClipEdited();
       setSelectedId(id);
       const range = trims[id] ?? { start: next.start, end: next.end };
       seekPlayback(momentStartTime(range));
     },
-    [selectedMoment.id, moments, trims, pausePlayback, seekPlayback],
+    [selectedMoment.id, moments, trims, pausePlayback, seekPlayback, markClipEdited],
   );
 
-  const handleLayoutChange = useCallback((next: FrameLayout) => {
-    setLayout(next);
-  }, []);
+  const handleLayoutChange = useCallback(
+    (next: FrameLayout) => {
+      if (next === layout) return;
+      markClipEdited();
+      setLayout(next);
+    },
+    [layout, markClipEdited],
+  );
 
-  const handleStyleChange = useCallback((next: CaptionStyleId) => {
-    setStyleId(next);
-    setCaptionsOn(true);
-  }, []);
+  const handleStyleChange = useCallback(
+    (next: CaptionStyleId) => {
+      if (next === styleId && captionsOn) return;
+      markClipEdited();
+      setStyleId(next);
+      setCaptionsOn(true);
+    },
+    [styleId, captionsOn, markClipEdited],
+  );
 
   const handleToggleCaptions = useCallback(() => {
     if (!hasCues) return;
+    markClipEdited();
     setCaptionsOn((previous) => !previous);
-  }, [hasCues]);
+  }, [hasCues, markClipEdited]);
+
+  const handleFocusChange = useCallback(
+    (value: number) => {
+      markClipEdited();
+      setFocusX(value);
+    },
+    [markClipEdited],
+  );
 
   const handleTitleChange = useCallback(
     (value: string) => {
+      markClipEdited();
       setTitles((previous) => ({ ...previous, [selectedMoment.id]: value.slice(0, 64) }));
     },
-    [selectedMoment.id],
+    [selectedMoment.id, markClipEdited],
   );
 
   const handleTitleBlur = useCallback(() => {
@@ -323,6 +355,7 @@ export default function Studio() {
 
   const handleTrimStart = useCallback(
     (value: number) => {
+      markClipEdited();
       pausePlayback();
       const minStart = Math.max(selectedMoment.start, clipEnd - MAX_CLIP_SECONDS);
       const maxStart = Math.max(minStart, clipEnd - MIN_CLIP_SECONDS);
@@ -336,11 +369,12 @@ export default function Studio() {
         seekPlayback(nextStart + Math.min(1.2, (clipEnd - nextStart) * 0.25));
       }
     },
-    [selectedMoment.id, selectedMoment.start, clipEnd, pausePlayback, getPlaybackTime, seekPlayback],
+    [selectedMoment.id, selectedMoment.start, clipEnd, pausePlayback, getPlaybackTime, seekPlayback, markClipEdited],
   );
 
   const handleTrimEnd = useCallback(
     (value: number) => {
+      markClipEdited();
       pausePlayback();
       const minEnd = Math.min(selectedMoment.end, clipStart + MIN_CLIP_SECONDS);
       const maxEnd = Math.min(selectedMoment.end, clipStart + MAX_CLIP_SECONDS);
@@ -362,19 +396,21 @@ export default function Studio() {
       pausePlayback,
       getPlaybackTime,
       seekPlayback,
+      markClipEdited,
     ],
   );
 
   const handleResetTrim = useCallback(() => {
+    if (!activeTrim) return;
+    markClipEdited();
     pausePlayback();
     setTrims((previous) => {
-      if (!(selectedMoment.id in previous)) return previous;
       const next = { ...previous };
       delete next[selectedMoment.id];
       return next;
     });
     seekPlayback(momentStartTime(selectedMoment));
-  }, [pausePlayback, selectedMoment, seekPlayback]);
+  }, [activeTrim, pausePlayback, selectedMoment, seekPlayback, markClipEdited]);
 
   const loadDemo = useCallback(() => {
     if (source.kind === 'demo') return;
@@ -682,7 +718,7 @@ export default function Studio() {
               onTitleChange={handleTitleChange}
               onTitleBlur={handleTitleBlur}
               onLayoutChange={handleLayoutChange}
-              onFocusChange={setFocusX}
+              onFocusChange={handleFocusChange}
               onStyleChange={handleStyleChange}
               onToggleCaptions={handleToggleCaptions}
               onTrimStart={handleTrimStart}

@@ -484,9 +484,22 @@ export function useLiveCapture({
       }
 
       markCapturing(id, true);
+      const seconds = current.windowSeconds ?? windowSeconds;
       let capturedId: string | undefined;
       try {
-        const captured = await captureLiveClip(id, current.windowSeconds ?? windowSeconds);
+        let captured: Awaited<ReturnType<typeof captureLiveClip>>;
+        try {
+          captured = await captureLiveClip(id, seconds);
+        } catch (error) {
+          if (!(error instanceof Error && /already being cut/i.test(error.message))) throw error;
+          onToast('Auto-clip is cutting a clip. Capture will start when it finishes.');
+          for (let attempt = 0; attempt < 180; attempt++) {
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            const info = await getLiveStatus(id, AbortSignal.timeout(5000)).catch(() => null);
+            if (!info || !info.autoCutting) break;
+          }
+          captured = await captureLiveClip(id, seconds);
+        }
         capturedId = captured.uploadId;
         const analysis = await analyzeUpload(capturedId, AbortSignal.timeout(180_000));
         const nextSource = clipSourceFromAnalysis(captured, analysis);
