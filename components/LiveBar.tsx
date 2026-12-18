@@ -4,6 +4,7 @@ import type { CSSProperties } from 'react';
 import { CircleAlert, LoaderCircle, Radio, Scissors, Sparkles, Square } from 'lucide-react';
 import { formatTime } from '@/lib/captions';
 import {
+  formatLiveWindow,
   LIVE_MIN_CAPTURE_SECONDS,
   LIVE_WINDOW_OPTIONS,
 } from '@/lib/live';
@@ -86,7 +87,7 @@ export default function LiveBar({
   return (
     <section
       className={`live-bar card${ended ? ' is-ended' : ''}${failed ? ' is-error' : ''}`}
-      aria-label="Live capture"
+      aria-label={`Live capture for ${session.title}`}
     >
       <div className="live-bar-status">
         <div className="live-bar-top">
@@ -107,7 +108,11 @@ export default function LiveBar({
 
       <div className="live-bar-window">
         <span className="field-label">Capture last</span>
-        <div className="segmented live-window" role="group" aria-label="Live capture window">
+        <div
+          className="segmented live-window"
+          role="group"
+          aria-label={`Live capture window for ${session.title}`}
+        >
           {LIVE_WINDOW_OPTIONS.map((seconds) => (
             <button
               key={seconds}
@@ -117,7 +122,7 @@ export default function LiveBar({
               disabled={capturing || stopping}
               onClick={() => onWindowChange(seconds)}
             >
-              {seconds}s
+              {formatLiveWindow(seconds)}
             </button>
           ))}
         </div>
@@ -148,7 +153,9 @@ export default function LiveBar({
             <Scissors size={16} aria-hidden="true" />
           )}
           <span>
-            {capturing ? `Capturing last ${captureSeconds}s…` : `Capture last ${captureSeconds}s`}
+            {capturing
+              ? `Capturing last ${formatLiveWindow(captureSeconds)}…`
+              : `Capture last ${formatLiveWindow(captureSeconds)}`}
           </span>
         </button>
         <button

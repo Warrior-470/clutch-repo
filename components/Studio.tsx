@@ -15,7 +15,7 @@ import { useLiveCapture } from '@/lib/client/useLiveCapture';
 import { useStreamImport } from '@/lib/client/useStreamImport';
 import { demoMoments, demoSource } from '@/lib/demo';
 import { clampNumber, formatClipLength, formatTime } from '@/lib/captions';
-import { LIVE_AUTO_HISTORY_LIMIT } from '@/lib/live';
+import { LIVE_AUTO_HISTORY_LIMIT, LIVE_MAX_SESSIONS } from '@/lib/live';
 import {
   MAX_CLIP_SECONDS,
   MIN_CLIP_SECONDS,
@@ -33,6 +33,7 @@ const INITIAL_TIME = FIRST_MOMENT.start + Math.min(2.2, (FIRST_MOMENT.end - FIRS
 
 interface AutoClipEntry {
   uploadId: string;
+  sessionId: string;
   label: string;
   score: number;
   source: StreamSource;
@@ -64,6 +65,7 @@ export default function Studio() {
   const [toast, setToast] = useState<{ id: number; message: string } | null>(null);
 
   const pageRef = useRef<HTMLDivElement>(null);
+  const editingSessionIdRef = useRef<string | null>(null);
   const importButtonRef = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const modalOpenerRef = useRef<HTMLElement | null>(null);
@@ -159,9 +161,10 @@ export default function Studio() {
   });
 
   const applyAnalysis = useCallback(
-    (nextSource: StreamSource, nextMoments: Moment[]) => {
+    (nextSource: StreamSource, nextMoments: Moment[], sessionId: string | null = null) => {
       const top = nextMoments[0];
       const target = momentStartTime({ start: top.start, end: top.end });
+      editingSessionIdRef.current = sessionId;
       setSource(nextSource);
       setMoments(nextMoments);
       setSelectedId(top.id);
@@ -187,25 +190,27 @@ export default function Studio() {
 
   const handleLiveStarted = useCallback(() => {
     setLiveModalOpen(false);
-    setAutoHistory([]);
   }, []);
 
   const handleAutoCaptured = useCallback(
-    (nextSource: StreamSource, nextMoments: Moment[]) => {
-      applyAnalysis(nextSource, nextMoments);
+    (nextSource: StreamSource, nextMoments: Moment[], sessionId: string) => {
+      const shouldApply = editingSessionIdRef.current === sessionId;
+      if (shouldApply) applyAnalysis(nextSource, nextMoments, sessionId);
       const uploadId = nextSource.uploadId;
-      if (!uploadId) return;
+      if (!uploadId) return shouldApply;
       const label = nextSource.title.replace(/^Auto clip\s*/i, '').trim() || 'Auto';
       setAutoHistory((previous) => [
         {
           uploadId,
+          sessionId,
           label,
           score: nextMoments[0]?.score ?? 0,
           source: nextSource,
           moments: nextMoments,
         },
         ...previous.filter((entry) => entry.uploadId !== uploadId),
-      ].slice(0, LIVE_AUTO_HISTORY_LIMIT));
+      ].slice(0, LIVE_AUTO_HISTORY_LIMIT * LIVE_MAX_SESSIONS));
+      return shouldApply;
     },
     [applyAnalysis],
   );
@@ -214,17 +219,17 @@ export default function Studio() {
     (uploadId: string) => {
       const entry = autoHistory.find((item) => item.uploadId === uploadId);
       if (!entry) return;
-      applyAnalysis(entry.source, entry.moments);
+      applyAnalysis(entry.source, entry.moments, entry.sessionId);
     },
     [autoHistory, applyAnalysis],
   );
 
   const {
-    session: liveSession,
+    sessions: liveSessions,
     starting: liveStarting,
     startError: liveStartError,
-    capturing: liveCapturing,
-    stopping: liveStopping,
+    capturingIds: liveCapturingIds,
+    stoppingIds: liveStoppingIds,
     windowSeconds: liveWindowSeconds,
     startLive,
     cancelStart,
@@ -501,17 +506,23 @@ export default function Studio() {
                   <RotateCcw size={14} aria-hidden="true" /> Demo stream
                 </button>
               )}
-              {!liveSession && (
-                <button
-                  type="button"
-                  className="btn btn-ghost live-open-btn"
-                  onClick={openLiveModal}
-                  aria-label="Go live"
-                >
-                  <Radio size={16} aria-hidden="true" />
-                  <span className="live-open-label">Go live</span>
-                </button>
-              )}
+              <button
+                type="button"
+                className="btn btn-ghost live-open-btn"
+                onClick={openLiveModal}
+                disabled={liveSessions.length >= LIVE_MAX_SESSIONS}
+                aria-label={liveSessions.length > 0 ? 'Add live stream' : 'Go live'}
+                title={
+                  liveSessions.length >= LIVE_MAX_SESSIONS
+                    ? 'Stop a live stream before adding another.'
+                    : undefined
+                }
+              >
+                <Radio size={16} aria-hidden="true" />
+                <span className="live-open-label">
+                  {liveSessions.length > 0 ? 'Add stream' : 'Go live'}
+                </span>
+              </button>
               <button
                 ref={importButtonRef}
                 type="button"
@@ -574,27 +585,33 @@ export default function Studio() {
             </div>
           </section>
 
-          {liveSession && (
+          {liveSessions.map((liveSession) => (
             <LiveBar
+              key={liveSession.id}
               session={liveSession}
-              windowSeconds={liveWindowSeconds}
-              capturing={liveCapturing}
-              stopping={liveStopping}
-              autoClips={autoHistory.map(({ uploadId, label, score }) => ({ uploadId, label, score }))}
+              windowSeconds={liveSession.windowSeconds ?? liveWindowSeconds}
+              capturing={liveCapturingIds.has(liveSession.id)}
+              stopping={liveStoppingIds.has(liveSession.id)}
+              autoClips={autoHistory
+                .filter((entry) => entry.sessionId === liveSession.id)
+                .map(({ uploadId, label, score }) => ({ uploadId, label, score }))}
               activeUploadId={source.uploadId}
-              onWindowChange={setLiveWindowSeconds}
-              onCapture={() => void captureLive()}
-              onStop={() => void stopLive()}
-              onToggleAuto={() => void toggleAutoClip()}
+              onWindowChange={(seconds) => setLiveWindowSeconds(seconds, liveSession.id)}
+              onCapture={() => void captureLive(liveSession.id)}
+              onStop={() => void stopLive(liveSession.id)}
+              onToggleAuto={() => void toggleAutoClip(liveSession.id)}
               onSelectAutoClip={loadAutoClip}
             />
-          )}
+          ))}
 
-          {liveSession?.source === 'twitch' && liveSession.twitchChannel && (
-            <TwitchWatch
-              channel={liveSession.twitchChannel}
-              streamTitle={liveSession.streamTitle}
-            />
+          {liveSessions.map((liveSession) =>
+            liveSession.source === 'twitch' && liveSession.twitchChannel ? (
+              <TwitchWatch
+                key={liveSession.id}
+                channel={liveSession.twitchChannel}
+                streamTitle={liveSession.streamTitle}
+              />
+            ) : null,
           )}
 
           {noticeVisible && (
@@ -615,7 +632,7 @@ export default function Studio() {
           )}
 
           <section
-            className={`workspace${noticeVisible ? ' has-notice' : ''}${liveSession ? ' has-live' : ''}`}
+            className={`workspace${noticeVisible ? ' has-notice' : ''}${liveSessions.length > 0 ? ' has-live' : ''}`}
             aria-label="Highlight workspace"
           >
             <MomentsList

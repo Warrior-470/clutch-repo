@@ -13,7 +13,7 @@ import {
   analyzeUpload,
   captureLiveClip,
   discardUpload,
-  getActiveLiveSession,
+  getActiveLiveSessions,
   getLiveStatus,
   isAbortError,
   setLiveAuto,
@@ -31,15 +31,23 @@ export interface StartLiveRequest {
 interface UseLiveCaptureOptions {
   /** Upload currently shown in the studio, if any. It is deleted after a new live clip is ready. */
   currentUploadId?: string;
-  onCaptured: (source: StreamSource, moments: Moment[]) => void;
-  /** Called for each clip that auto-clip cut and Clutch finished reading. */
-  onAutoCaptured: (source: StreamSource, moments: Moment[]) => void;
+  onCaptured: (source: StreamSource, moments: Moment[], sessionId: string) => void;
+  /** Called for each clip that auto-clip cut and Clutch finished reading. Returns true when it opened in the Studio. */
+  onAutoCaptured: (source: StreamSource, moments: Moment[], sessionId: string) => boolean;
   onStarted: () => void;
   onToast: (message: string) => void;
 }
 
 function momentCountLabel(count: number): string {
   return `${count} moment${count === 1 ? '' : 's'}`;
+}
+
+function isActiveSession(session: LiveSessionInfo): boolean {
+  return session.status === 'connecting' || session.status === 'live';
+}
+
+function replaceSession(sessions: LiveSessionInfo[], info: LiveSessionInfo): LiveSessionInfo[] {
+  return sessions.map((session) => (session.id === info.id ? info : session));
 }
 
 function clipSourceFromAnalysis(
@@ -67,19 +75,19 @@ export function useLiveCapture({
   onStarted,
   onToast,
 }: UseLiveCaptureOptions) {
-  const [session, setSession] = useState<LiveSessionInfo | null>(null);
+  const [sessions, setSessions] = useState<LiveSessionInfo[]>([]);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
-  const [capturing, setCapturing] = useState(false);
-  const [stopping, setStopping] = useState(false);
+  const [capturingIds, setCapturingIds] = useState<Set<string>>(() => new Set());
+  const [stoppingIds, setStoppingIds] = useState<Set<string>>(() => new Set());
   const [windowSeconds, setWindowSecondsState] = useState<number>(DEFAULT_LIVE_WINDOW_SECONDS);
 
-  const sessionRef = useRef<LiveSessionInfo | null>(null);
+  const sessionsRef = useRef<LiveSessionInfo[]>([]);
   const currentUploadIdRef = useRef(currentUploadId);
   const startControllerRef = useRef<AbortController | null>(null);
-  const capturingRef = useRef(false);
-  const stoppingRef = useRef(false);
-  const autoToggleRef = useRef(false);
+  const capturingIdsRef = useRef<Set<string>>(new Set());
+  const stoppingIdsRef = useRef<Set<string>>(new Set());
+  const autoToggleIdsRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
 
   // Auto-clip clips are analyzed one at a time in the browser. The server only
@@ -89,6 +97,27 @@ export function useLiveCapture({
   const autoProcessingRef = useRef(false);
   const onAutoCapturedRef = useRef(onAutoCaptured);
   const onToastRef = useRef(onToast);
+
+  const commitSessions = useCallback((next: LiveSessionInfo[]) => {
+    sessionsRef.current = next;
+    if (mountedRef.current) setSessions(next);
+  }, []);
+
+  const markCapturing = useCallback((id: string, value: boolean) => {
+    const next = new Set(capturingIdsRef.current);
+    if (value) next.add(id);
+    else next.delete(id);
+    capturingIdsRef.current = next;
+    if (mountedRef.current) setCapturingIds(next);
+  }, []);
+
+  const markStopping = useCallback((id: string, value: boolean) => {
+    const next = new Set(stoppingIdsRef.current);
+    if (value) next.add(id);
+    else next.delete(id);
+    stoppingIdsRef.current = next;
+    if (mountedRef.current) setStoppingIds(next);
+  }, []);
 
   useEffect(() => {
     onAutoCapturedRef.current = onAutoCaptured;
@@ -114,18 +143,25 @@ export function useLiveCapture({
       while (autoQueueRef.current.length > 0) {
         const item = autoQueueRef.current.shift();
         if (!item) break;
-        const active = sessionRef.current;
-        if (!active || active.id !== item.sessionId) continue;
+        const stillOpen = () =>
+          sessionsRef.current.some((session) => session.id === item.sessionId) &&
+          !stoppingIdsRef.current.has(item.sessionId);
+        if (!stillOpen()) continue;
         try {
           const analysis = await analyzeUpload(item.clip.uploadId, AbortSignal.timeout(180_000));
-          const stillActive = sessionRef.current;
-          if (!mountedRef.current || !stillActive || stillActive.id !== item.sessionId) continue;
-          onAutoCapturedRef.current(
+          if (!mountedRef.current || !stillOpen()) continue;
+          const applied = onAutoCapturedRef.current(
             clipSourceFromAnalysis(item.clip, analysis),
             analysis.moments,
+            item.sessionId,
           );
+          const sessionTitle =
+            sessionsRef.current.find((session) => session.id === item.sessionId)?.title ??
+            'another stream';
           onToastRef.current(
-            `Auto clip ready. ${momentCountLabel(analysis.moments.length)} found. Top score ${analysis.moments[0].score}.`,
+            applied
+              ? `Auto clip ready. ${momentCountLabel(analysis.moments.length)} found. Top score ${analysis.moments[0].score}.`
+              : `Auto clip ready from ${sessionTitle}. Open it from the auto clips list.`,
           );
         } catch (error) {
           if (mountedRef.current) {
@@ -158,42 +194,53 @@ export function useLiveCapture({
     [drainAutoQueue],
   );
 
-  // Restore an active Twitch session when this page opens on a new tab or device.
+  // Restore active live sessions when this page opens on a new tab or device.
   useEffect(() => {
     const controller = new AbortController();
     let cancelled = false;
     void (async () => {
       try {
-        const info = await getActiveLiveSession(controller.signal);
-        if (cancelled || !info || sessionRef.current || startControllerRef.current) return;
+        const active = await getActiveLiveSessions(controller.signal);
+        if (
+          cancelled ||
+          active.length === 0 ||
+          sessionsRef.current.length > 0 ||
+          startControllerRef.current
+        ) {
+          return;
+        }
         seenAutoIdsRef.current = new Set();
         autoQueueRef.current = [];
-        sessionRef.current = info;
-        setSession(info);
-        if (
-          typeof info.windowSeconds === 'number' &&
-          (LIVE_WINDOW_OPTIONS as readonly number[]).includes(info.windowSeconds)
-        ) {
-          setWindowSecondsState(info.windowSeconds);
+        commitSessions(active);
+        const withWindow = active.find(
+          (info) =>
+            typeof info.windowSeconds === 'number' &&
+            (LIVE_WINDOW_OPTIONS as readonly number[]).includes(info.windowSeconds),
+        );
+        if (withWindow?.windowSeconds !== undefined) {
+          setWindowSecondsState(withWindow.windowSeconds);
         }
-        enqueueAutoClips(info);
+        for (const info of active) enqueueAutoClips(info);
       } catch (error) {
         if (cancelled || isAbortError(error)) return;
-        // The page still works when there is no live session to restore.
+        // The page still works when there are no live sessions to restore.
       }
     })();
     return () => {
       cancelled = true;
       controller.abort();
     };
-  }, [enqueueAutoClips]);
+  }, [commitSessions, enqueueAutoClips]);
 
-  // Poll the server while a stream is live so the buffer counter stays current
-  // and an ended stream is detected without waiting for the next capture.
+  // Poll every active stream so each buffer counter stays current and ended
+  // streams are detected without waiting for the next capture.
+  const activeKey = sessions
+    .filter(isActiveSession)
+    .map((session) => session.id)
+    .join(',');
+
   useEffect(() => {
-    const id = session?.id;
-    if (!id) return;
-    if (session.status !== 'connecting' && session.status !== 'live') return;
+    if (!activeKey) return;
 
     let cancelled = false;
     let busy = false;
@@ -202,28 +249,45 @@ export function useLiveCapture({
       if (busy || cancelled) return;
       busy = true;
       try {
-        const next = await getLiveStatus(id, controller.signal);
-        if (!cancelled && sessionRef.current?.id === id) {
-          if (next === null) {
-            const locallyStopping = stoppingRef.current;
-            sessionRef.current = null;
-            autoQueueRef.current = [];
-            if (mountedRef.current) {
-              setSession(null);
-              if (!locallyStopping) {
-                stoppingRef.current = false;
-                setStopping(false);
-                onToastRef.current('The live stream stopped.');
-              }
+        const ids = sessionsRef.current.filter(isActiveSession).map((session) => session.id);
+        if (ids.length === 0) return;
+        const results = await Promise.all(
+          ids.map(async (id) => {
+            try {
+              return { id, info: await getLiveStatus(id, controller.signal) };
+            } catch {
+              return { id, info: undefined };
             }
-            return;
+          }),
+        );
+        if (cancelled) return;
+        const byId = new Map<string, LiveSessionInfo | null>();
+        for (const result of results) {
+          if (result.info !== undefined) byId.set(result.id, result.info);
+        }
+        if (byId.size === 0) return;
+
+        const next: LiveSessionInfo[] = [];
+        const stopped: LiveSessionInfo[] = [];
+        for (const session of sessionsRef.current) {
+          if (!byId.has(session.id)) {
+            next.push(session);
+            continue;
           }
-          sessionRef.current = next;
-          setSession(next);
-          enqueueAutoClips(next);
+          const info = byId.get(session.id) ?? null;
+          if (info === null) {
+            if (!stoppingIdsRef.current.has(session.id)) stopped.push(session);
+            continue;
+          }
+          next.push(info);
+          enqueueAutoClips(info);
+        }
+        commitSessions(next);
+        for (const session of stopped) {
+          onToastRef.current(`${session.title} stopped.`);
         }
       } catch {
-        // A single missed poll should not drop the live bar. The next poll retries.
+        // A single missed poll should not drop the live bars. The next poll retries.
       } finally {
         busy = false;
       }
@@ -234,27 +298,43 @@ export function useLiveCapture({
       controller.abort();
       window.clearInterval(timer);
     };
-  }, [session?.id, session?.status, enqueueAutoClips]);
+  }, [activeKey, commitSessions, enqueueAutoClips]);
 
-  const setWindowSeconds = useCallback((seconds: number) => {
-    const allowed = LIVE_WINDOW_OPTIONS as readonly number[];
-    if (!allowed.includes(seconds)) return;
-    setWindowSecondsState(seconds);
-    const current = sessionRef.current;
-    if (!current) return;
-    void setLiveAuto(current.id, { windowSeconds: seconds })
-      .then((info) => {
-        if (sessionRef.current?.id === info.id && mountedRef.current) {
-          sessionRef.current = info;
-          setSession(info);
-        }
-      })
-      .catch(() => {});
-  }, []);
+  const setWindowSeconds = useCallback(
+    (seconds: number, sessionId?: string) => {
+      const allowed = LIVE_WINDOW_OPTIONS as readonly number[];
+      if (!allowed.includes(seconds)) return;
+      setWindowSecondsState(seconds);
+      if (!sessionId) return;
+      const current = sessionsRef.current.find((session) => session.id === sessionId);
+      if (!current) return;
+      const optimistic: LiveSessionInfo = { ...current, windowSeconds: seconds };
+      commitSessions(replaceSession(sessionsRef.current, optimistic));
+      void setLiveAuto(sessionId, { windowSeconds: seconds })
+        .then((info) => {
+          if (!mountedRef.current) return;
+          if (sessionsRef.current.some((session) => session.id === sessionId)) {
+            commitSessions(replaceSession(sessionsRef.current, info));
+          }
+        })
+        .catch((error) => {
+          if (!mountedRef.current) return;
+          if (sessionsRef.current.some((session) => session.id === sessionId)) {
+            commitSessions(replaceSession(sessionsRef.current, current));
+          }
+          onToast(
+            error instanceof Error && error.message
+              ? error.message
+              : 'Could not change the capture window. Try again.',
+          );
+        });
+    },
+    [commitSessions, onToast],
+  );
 
   const startLive = useCallback(
     async (request: StartLiveRequest) => {
-      if (sessionRef.current || startControllerRef.current) return;
+      if (startControllerRef.current) return;
 
       let payload: StartLiveInput;
       if (request.kind === 'twitch') {
@@ -288,10 +368,12 @@ export function useLiveCapture({
           void stopLiveStream(info.id).catch(() => {});
           return;
         }
-        seenAutoIdsRef.current = new Set();
-        autoQueueRef.current = [];
-        sessionRef.current = info;
-        setSession(info);
+        const existing = sessionsRef.current;
+        const next = existing.some((session) => session.id === info.id)
+          ? replaceSession(existing, info)
+          : [...existing, info];
+        commitSessions(next);
+        enqueueAutoClips(info);
         onStarted();
         onToast(
           info.ready
@@ -316,7 +398,7 @@ export function useLiveCapture({
         }
       }
     },
-    [windowSeconds, onStarted, onToast],
+    [windowSeconds, onStarted, onToast, commitSessions, enqueueAutoClips],
   );
 
   const cancelStart = useCallback(() => {
@@ -329,109 +411,118 @@ export function useLiveCapture({
     setStartError(null);
   }, []);
 
-  const toggleAutoClip = useCallback(async () => {
-    const current = sessionRef.current;
-    if (!current || autoToggleRef.current) return;
-    autoToggleRef.current = true;
-    const enable = !current.autoClip;
-    const optimistic: LiveSessionInfo = { ...current, autoClip: enable };
-    sessionRef.current = optimistic;
-    setSession((previous) => (previous && previous.id === current.id ? optimistic : previous));
-    try {
-      const info = await setLiveAuto(current.id, { enabled: enable, windowSeconds });
-      if (sessionRef.current?.id === info.id) {
-        sessionRef.current = info;
-        setSession(info);
-        enqueueAutoClips(info);
+  const toggleAutoClip = useCallback(
+    async (id: string) => {
+      const current = sessionsRef.current.find((session) => session.id === id);
+      if (!current || autoToggleIdsRef.current.has(id)) return;
+      autoToggleIdsRef.current.add(id);
+      const enable = !current.autoClip;
+      const optimistic: LiveSessionInfo = { ...current, autoClip: enable };
+      commitSessions(replaceSession(sessionsRef.current, optimistic));
+      try {
+        const info = await setLiveAuto(id, {
+          enabled: enable,
+          windowSeconds: current.windowSeconds ?? windowSeconds,
+        });
+        if (mountedRef.current && sessionsRef.current.some((session) => session.id === id)) {
+          commitSessions(replaceSession(sessionsRef.current, info));
+          enqueueAutoClips(info);
+        }
+        onToast(
+          enable
+            ? 'Auto-clip is on. Clutch cuts clips by itself while you watch.'
+            : 'Auto-clip is off.',
+        );
+      } catch (error) {
+        if (mountedRef.current && sessionsRef.current.some((session) => session.id === id)) {
+          commitSessions(replaceSession(sessionsRef.current, current));
+        }
+        onToast(
+          error instanceof Error && error.message
+            ? error.message
+            : 'Could not change auto-clip. Try again.',
+        );
+      } finally {
+        autoToggleIdsRef.current.delete(id);
       }
-      onToast(
-        enable
-          ? 'Auto-clip is on. Clutch cuts clips by itself while you watch.'
-          : 'Auto-clip is off.',
-      );
-    } catch (error) {
-      if (sessionRef.current?.id === current.id) {
-        sessionRef.current = current;
-        setSession((previous) => (previous && previous.id === current.id ? current : previous));
+    },
+    [windowSeconds, commitSessions, enqueueAutoClips, onToast],
+  );
+
+  const stopLive = useCallback(
+    async (id: string) => {
+      const current = sessionsRef.current.find((session) => session.id === id);
+      if (!current || capturingIdsRef.current.has(id) || stoppingIdsRef.current.has(id)) return;
+      markStopping(id, true);
+      autoQueueRef.current = autoQueueRef.current.filter((item) => item.sessionId !== id);
+      try {
+        await stopLiveStream(id);
+      } catch (error) {
+        markStopping(id, false);
+        onToast(
+          error instanceof Error && error.message
+            ? error.message
+            : 'Could not stop the live stream. Try again.',
+        );
+        return;
       }
-      onToast(
-        error instanceof Error && error.message
-          ? error.message
-          : 'Could not change auto-clip. Try again.',
-      );
-    } finally {
-      autoToggleRef.current = false;
-    }
-  }, [windowSeconds, enqueueAutoClips, onToast]);
+      commitSessions(sessionsRef.current.filter((session) => session.id !== id));
+      markStopping(id, false);
+      markCapturing(id, false);
+      onToast(`${current.title} stopped.`);
+    },
+    [commitSessions, markCapturing, markStopping, onToast],
+  );
 
-  const stopLive = useCallback(async () => {
-    const current = sessionRef.current;
-    if (!current || capturingRef.current || stoppingRef.current) return;
-    stoppingRef.current = true;
-    setStopping(true);
-    autoQueueRef.current = [];
-    try {
-      await stopLiveStream(current.id);
-    } catch {
-      // Clearing the local session is still right when the server already stopped it.
-    }
-    sessionRef.current = null;
-    stoppingRef.current = false;
-    if (mountedRef.current) {
-      setSession(null);
-      setStopping(false);
-    }
-    onToast('Live capture stopped.');
-  }, [onToast]);
-
-  const captureLive = useCallback(async () => {
-    const current = sessionRef.current;
-    if (!current || capturingRef.current) return;
-    if (!current.ready) {
-      onToast('Still buffering. Wait a few seconds and try again.');
-      return;
-    }
-
-    capturingRef.current = true;
-    setCapturing(true);
-    let capturedId: string | undefined;
-    try {
-      const captured = await captureLiveClip(current.id, windowSeconds);
-      capturedId = captured.uploadId;
-      const analysis = await analyzeUpload(capturedId, AbortSignal.timeout(180_000));
-      const nextSource = clipSourceFromAnalysis(captured, analysis);
-
-      const previousUploadId = currentUploadIdRef.current;
-      onCaptured(nextSource, analysis.moments);
-      if (
-        previousUploadId &&
-        previousUploadId !== captured.uploadId &&
-        !seenAutoIdsRef.current.has(previousUploadId)
-      ) {
-        discardUpload(previousUploadId);
+  const captureLive = useCallback(
+    async (id: string) => {
+      const current = sessionsRef.current.find((session) => session.id === id);
+      if (!current || capturingIdsRef.current.has(id)) return;
+      if (!current.ready) {
+        onToast('Still buffering. Wait a few seconds and try again.');
+        return;
       }
-      onToast(
-        `Live clip captured. ${momentCountLabel(analysis.moments.length)} found. Top score ${analysis.moments[0].score}.`,
-      );
-    } catch (error) {
-      if (capturedId) discardUpload(capturedId);
-      onToast(
-        error instanceof Error && error.message
-          ? error.message
-          : 'Could not capture this live moment. Try again.',
-      );
-    } finally {
-      capturingRef.current = false;
-      if (mountedRef.current) setCapturing(false);
-    }
-  }, [windowSeconds, onCaptured, onToast]);
+
+      markCapturing(id, true);
+      let capturedId: string | undefined;
+      try {
+        const captured = await captureLiveClip(id, current.windowSeconds ?? windowSeconds);
+        capturedId = captured.uploadId;
+        const analysis = await analyzeUpload(capturedId, AbortSignal.timeout(180_000));
+        const nextSource = clipSourceFromAnalysis(captured, analysis);
+
+        const previousUploadId = currentUploadIdRef.current;
+        onCaptured(nextSource, analysis.moments, id);
+        if (
+          previousUploadId &&
+          previousUploadId !== captured.uploadId &&
+          !seenAutoIdsRef.current.has(previousUploadId)
+        ) {
+          discardUpload(previousUploadId);
+        }
+        onToast(
+          `Live clip captured. ${momentCountLabel(analysis.moments.length)} found. Top score ${analysis.moments[0].score}.`,
+        );
+      } catch (error) {
+        if (capturedId) discardUpload(capturedId);
+        onToast(
+          error instanceof Error && error.message
+            ? error.message
+            : 'Could not capture this live moment. Try again.',
+        );
+      } finally {
+        markCapturing(id, false);
+      }
+    },
+    [windowSeconds, onCaptured, onToast, markCapturing],
+  );
 
   return {
-    session,
+    sessions,
     starting,
     startError,
-    capturing,
-    stopping,
+    capturingIds,
+    stoppingIds,
     windowSeconds,
     startLive,
     cancelStart,

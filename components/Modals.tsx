@@ -11,7 +11,7 @@ import {
 } from 'react';
 import { Check, CircleAlert, Download, Film, LoaderCircle, Radio, Upload, X } from 'lucide-react';
 import { formatBytes, formatSeconds, formatTime } from '@/lib/captions';
-import { LIVE_WINDOW_OPTIONS } from '@/lib/live';
+import { formatLiveWindow, LIVE_WINDOW_OPTIONS } from '@/lib/live';
 import { UPLOAD_FORMAT_ERROR, UPLOAD_LIMIT_HINT } from '@/lib/upload';
 import type { ExportUiState, UploadUiState } from '@/lib/client/ui-state';
 
@@ -362,7 +362,7 @@ export function LiveModal({
           <div className="live-window-copy">
             <span className="field-label">Auto-clip while I watch</span>
             <span className="live-help">
-              Clutch cuts a clip by itself when the stream gets loud, and at least every 40 seconds.
+              Clutch cuts a clip by itself when the stream gets loud, and at least every 40 seconds. Longer windows wait longer between cuts.
             </span>
           </div>
           <button
@@ -393,7 +393,7 @@ export function LiveModal({
                 disabled={connecting}
                 onClick={() => onWindowChange(seconds)}
               >
-                {seconds}s
+                {formatLiveWindow(seconds)}
               </button>
             ))}
           </div>

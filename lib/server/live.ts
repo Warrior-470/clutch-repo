@@ -13,6 +13,7 @@ import {
   LIVE_AUTO_SPIKE_DB,
   LIVE_BUFFER_KEEP_SECONDS,
   LIVE_MAX_CAPTURE_SECONDS,
+  LIVE_MAX_SESSIONS,
   LIVE_MIN_CAPTURE_SECONDS,
   LIVE_START_TIMEOUT_MS,
   normalizeLiveWindow,
@@ -96,6 +97,7 @@ interface LiveSegment {
 
 interface LiveStore {
   sessions: Map<string, LiveSession>;
+  pendingStarts: number;
   timer: ReturnType<typeof setInterval> | null;
   autoTimer: ReturnType<typeof setInterval> | null;
   watchdogTimer: ReturnType<typeof setInterval> | null;
@@ -120,6 +122,7 @@ function store(): LiveStore {
   if (!current) {
     current = {
       sessions: new Map(),
+      pendingStarts: 0,
       timer: null,
       autoTimer: null,
       watchdogTimer: null,
@@ -631,100 +634,108 @@ export async function startLiveSession(input: StartLiveInput): Promise<LiveSessi
   await removeStaleDirs();
 
   const current = store();
-  if (current.sessions.size >= 3) {
-    throw new LiveError(429, 'Three live streams are already open. Stop one before starting another.');
+  if (current.sessions.size + current.pendingStarts >= LIVE_MAX_SESSIONS) {
+    throw new LiveError(
+      429,
+      `${LIVE_MAX_SESSIONS} live streams are already open. Stop one before starting another.`,
+    );
   }
+  current.pendingStarts += 1;
 
-  let url = target.url ?? '';
-  let title = target.title ?? '';
-  let streamTitle: string | undefined;
-  let twitchExpiresAt: number | null = null;
-  if (target.source === 'twitch' && target.twitchChannel) {
-    let resolved;
-    try {
-      resolved = await resolveTwitchPlayback(target.twitchChannel);
-    } catch (error) {
-      if (error instanceof TwitchError) throw new LiveError(error.status, error.message);
-      throw new LiveError(502, 'Could not reach Twitch. Check the connection and try again.');
+  try {
+    let url = target.url ?? '';
+    let title = target.title ?? '';
+    let streamTitle: string | undefined;
+    let twitchExpiresAt: number | null = null;
+    if (target.source === 'twitch' && target.twitchChannel) {
+      let resolved;
+      try {
+        resolved = await resolveTwitchPlayback(target.twitchChannel);
+      } catch (error) {
+        if (error instanceof TwitchError) throw new LiveError(error.status, error.message);
+        throw new LiveError(502, 'Could not reach Twitch. Check the connection and try again.');
+      }
+      try {
+        url = await getTwitchProxyUrl(resolved.url);
+      } catch {
+        throw new LiveError(500, 'Could not start the Twitch stream reader. Try again.');
+      }
+      title = `Twitch · ${resolved.displayName || target.twitchChannel}`;
+      streamTitle = resolved.streamTitle;
+      twitchExpiresAt = resolved.expiresAt ?? Date.now() + TWITCH_DEFAULT_TOKEN_MS;
     }
-    try {
-      url = await getTwitchProxyUrl(resolved.url);
-    } catch {
-      throw new LiveError(500, 'Could not start the Twitch stream reader. Try again.');
+
+    const id = randomUUID();
+    const dir = path.join(LIVE_ROOT, id);
+    await mkdir(dir, { recursive: true });
+
+    const placeholder = {} as ChildProcess;
+    const session: LiveSession = {
+      id,
+      title,
+      url,
+      source: target.source,
+      twitchChannel: target.twitchChannel,
+      streamTitle,
+      dir,
+      runs: [],
+      child: placeholder,
+      status: 'connecting',
+      lastSeenAt: Date.now(),
+      everLive: false,
+      stopping: false,
+      busy: false,
+      generation: 0,
+      reconnecting: false,
+      refreshing: false,
+      reconnectAttempts: 0,
+      reconnectTimer: null,
+      refreshTimer: null,
+      twitchExpiresAt,
+      lastLaunchAt: 0,
+      auto: {
+        enabled: input.autoClip === true,
+        windowSeconds: normalizeLiveWindow(input.windowSeconds),
+        baseline: null,
+        lastSampleAt: 0,
+        lastCaptureAt: 0,
+        sampling: false,
+        clips: [],
+      },
+    };
+    current.sessions.set(id, session);
+    const launched = await launchIngest(session);
+    if (!launched && !session.stopping) {
+      session.status = 'error';
+      session.error = session.error || 'Could not start the live stream reader.';
     }
-    title = `Twitch · ${resolved.displayName || target.twitchChannel}`;
-    streamTitle = resolved.streamTitle;
-    twitchExpiresAt = resolved.expiresAt ?? Date.now() + TWITCH_DEFAULT_TOKEN_MS;
+
+    const deadline = Date.now() + LIVE_START_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      if (session.status === 'error') {
+        const message =
+          session.error || 'Could not open this live stream. Check the URL and make sure it is live.';
+        await stopSession(session);
+        throw new LiveError(422, message);
+      }
+      const segments = readSegments(session);
+      if (segments.length > 0) {
+        markLiveIfReady(session, segments);
+        scheduleTwitchRefresh(session);
+        return buildInfo(session);
+      }
+      if (session.status === 'ended') break;
+      await delay(START_POLL_MS);
+    }
+
+    await stopSession(session);
+    throw new LiveError(
+      504,
+      'Could not connect to this live stream in time. Check that the URL is live and try again.',
+    );
+  } finally {
+    current.pendingStarts -= 1;
   }
-
-  const id = randomUUID();
-  const dir = path.join(LIVE_ROOT, id);
-  await mkdir(dir, { recursive: true });
-
-  const placeholder = {} as ChildProcess;
-  const session: LiveSession = {
-    id,
-    title,
-    url,
-    source: target.source,
-    twitchChannel: target.twitchChannel,
-    streamTitle,
-    dir,
-    runs: [],
-    child: placeholder,
-    status: 'connecting',
-    lastSeenAt: Date.now(),
-    everLive: false,
-    stopping: false,
-    busy: false,
-    generation: 0,
-    reconnecting: false,
-    refreshing: false,
-    reconnectAttempts: 0,
-    reconnectTimer: null,
-    refreshTimer: null,
-    twitchExpiresAt,
-    lastLaunchAt: 0,
-    auto: {
-      enabled: input.autoClip === true,
-      windowSeconds: normalizeLiveWindow(input.windowSeconds),
-      baseline: null,
-      lastSampleAt: 0,
-      lastCaptureAt: 0,
-      sampling: false,
-      clips: [],
-    },
-  };
-  current.sessions.set(id, session);
-  const launched = await launchIngest(session);
-  if (!launched && !session.stopping) {
-    session.status = 'error';
-    session.error = session.error || 'Could not start the live stream reader.';
-  }
-
-  const deadline = Date.now() + LIVE_START_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    if (session.status === 'error') {
-      const message =
-        session.error || 'Could not open this live stream. Check the URL and make sure it is live.';
-      await stopSession(session);
-      throw new LiveError(422, message);
-    }
-    const segments = readSegments(session);
-    if (segments.length > 0) {
-      markLiveIfReady(session, segments);
-      scheduleTwitchRefresh(session);
-      return buildInfo(session);
-    }
-    if (session.status === 'ended') break;
-    await delay(START_POLL_MS);
-  }
-
-  await stopSession(session);
-  throw new LiveError(
-    504,
-    'Could not connect to this live stream in time. Check that the URL is live and try again.',
-  );
 }
 
 export async function getLiveSessionInfo(id: string): Promise<LiveSessionInfo | null> {
@@ -735,15 +746,26 @@ export async function getLiveSessionInfo(id: string): Promise<LiveSessionInfo | 
   return buildInfo(session);
 }
 
+/** Returns all open live sessions so a page or device can resume them. */
+export async function getActiveLiveSessionsInfo(): Promise<LiveSessionInfo[]> {
+  const sessions = [...store().sessions.values()];
+  const active: LiveSessionInfo[] = [];
+  for (const session of sessions) {
+    if (session.stopping) continue;
+    session.lastSeenAt = Date.now();
+    active.push(await buildInfo(session));
+  }
+  return active;
+}
+
 /** Returns the newest running Twitch session so a new page or device can resume it. */
 export async function getActiveTwitchSessionInfo(): Promise<LiveSessionInfo | null> {
-  const sessions = [...store().sessions.values()];
-  for (let i = sessions.length - 1; i >= 0; i--) {
-    const session = sessions[i];
-    if (session.source !== 'twitch' || session.stopping) continue;
+  const active = await getActiveLiveSessionsInfo();
+  for (let i = active.length - 1; i >= 0; i--) {
+    const session = active[i];
+    if (session.source !== 'twitch') continue;
     if (session.status !== 'live' && session.status !== 'connecting') continue;
-    session.lastSeenAt = Date.now();
-    return buildInfo(session);
+    return session;
   }
   return null;
 }
@@ -960,80 +982,87 @@ function measureLoudness(file: string): Promise<number | null> {
  * Runs while auto-clip is on. It samples the newest buffered second, then cuts
  * a clip when the sound jumps above its recent level, or after a short wait.
  */
+async function tickAutoClip(session: LiveSession): Promise<void> {
+  const auto = session.auto;
+  if (!auto.enabled || auto.sampling || session.busy || session.stopping) return;
+  if (session.status !== 'live') return;
+  const now = Date.now();
+  if (now - auto.lastSampleAt < AUTO_TICK_MS - 300) return;
+  auto.sampling = true;
+  try {
+    const allSegments = readSegments(session);
+    markLiveIfReady(session, allSegments);
+    const segments = await pruneSegments(session, allSegments);
+    if (!auto.enabled || session.busy || session.stopping) return;
+    const buffered = segments.reduce((sum, segment) => sum + segment.duration, 0);
+    if (segments.length === 0 || buffered < auto.windowSeconds + 1) return;
+    const newest = segments[segments.length - 1];
+    const value = await measureLoudness(newest.file);
+    auto.lastSampleAt = Date.now();
+    if (!auto.enabled || session.busy || session.stopping || session.status !== 'live') {
+      return;
+    }
+
+    let spike = false;
+    if (value !== null) {
+      const previous = auto.baseline;
+      spike = previous !== null && value > previous + LIVE_AUTO_SPIKE_DB && value > -40;
+      auto.baseline = previous === null ? value : previous * 0.8 + value * 0.2;
+    }
+
+    const sinceLast = Date.now() - auto.lastCaptureAt;
+    const firstCut = auto.lastCaptureAt === 0;
+    const fallbackSeconds = Math.max(LIVE_AUTO_FALLBACK_SECONDS, auto.windowSeconds);
+    const cooldownSeconds = Math.max(
+      LIVE_AUTO_COOLDOWN_SECONDS,
+      Math.round(auto.windowSeconds / 2),
+    );
+    const cooldownOk = firstCut || sinceLast >= cooldownSeconds * 1000;
+    const fallbackDue = firstCut || sinceLast >= fallbackSeconds * 1000;
+    if (!fallbackDue && !(spike && cooldownOk)) return;
+
+    const previousLast = auto.lastCaptureAt;
+    let clip: LiveCaptureResponse;
+    try {
+      clip = await captureLiveClip(session.id, auto.windowSeconds, { titlePrefix: 'Auto clip' });
+    } catch (error) {
+      auto.lastCaptureAt = error instanceof LiveError && error.status === 409 ? previousLast : Date.now();
+      if (!(error instanceof LiveError && error.status === 409)) {
+        console.error(
+          '[live] auto capture failed:',
+          error instanceof Error ? error.message.slice(0, 200) : 'unknown error',
+        );
+      }
+      return;
+    }
+    auto.lastCaptureAt = Date.now();
+    if (store().sessions.get(session.id) !== session) {
+      void deleteUpload(clip.uploadId);
+      return;
+    }
+    auto.clips.push({
+      uploadId: clip.uploadId,
+      title: clip.title,
+      duration: clip.duration,
+      videoUrl: clip.videoUrl,
+      createdAt: Date.now(),
+    });
+    if (auto.clips.length > LIVE_AUTO_MAX_CLIPS) {
+      auto.clips.splice(0, auto.clips.length - LIVE_AUTO_MAX_CLIPS);
+    }
+  } catch (error) {
+    console.error(
+      '[live] auto-clip tick failed:',
+      error instanceof Error ? error.message.slice(0, 200) : 'unknown error',
+    );
+  } finally {
+    auto.sampling = false;
+  }
+}
+
 async function tickAutoClips(): Promise<void> {
   const current = store();
-  for (const session of [...current.sessions.values()]) {
-    const auto = session.auto;
-    if (!auto.enabled || auto.sampling || session.busy || session.stopping) continue;
-    if (session.status !== 'live') continue;
-    const now = Date.now();
-    if (now - auto.lastSampleAt < AUTO_TICK_MS - 300) continue;
-    auto.sampling = true;
-    try {
-      const allSegments = readSegments(session);
-      markLiveIfReady(session, allSegments);
-      const segments = await pruneSegments(session, allSegments);
-      if (!auto.enabled || session.busy || session.stopping) continue;
-      const buffered = segments.reduce((sum, segment) => sum + segment.duration, 0);
-      if (segments.length === 0 || buffered < auto.windowSeconds + 1) continue;
-      const newest = segments[segments.length - 1];
-      const value = await measureLoudness(newest.file);
-      auto.lastSampleAt = Date.now();
-      if (!auto.enabled || session.busy || session.stopping || session.status !== 'live') {
-        continue;
-      }
-
-      let spike = false;
-      if (value !== null) {
-        const previous = auto.baseline;
-        spike = previous !== null && value > previous + LIVE_AUTO_SPIKE_DB && value > -40;
-        auto.baseline = previous === null ? value : previous * 0.8 + value * 0.2;
-      }
-
-      const sinceLast = Date.now() - auto.lastCaptureAt;
-      const firstCut = auto.lastCaptureAt === 0;
-      const cooldownOk = firstCut || sinceLast >= LIVE_AUTO_COOLDOWN_SECONDS * 1000;
-      const fallbackDue = firstCut || sinceLast >= LIVE_AUTO_FALLBACK_SECONDS * 1000;
-      if (!fallbackDue && !(spike && cooldownOk)) continue;
-
-      const previousLast = auto.lastCaptureAt;
-      auto.lastCaptureAt = Date.now();
-      let clip: LiveCaptureResponse;
-      try {
-        clip = await captureLiveClip(session.id, auto.windowSeconds, { titlePrefix: 'Auto clip' });
-      } catch (error) {
-        auto.lastCaptureAt = error instanceof LiveError && error.status === 409 ? previousLast : Date.now();
-        if (!(error instanceof LiveError && error.status === 409)) {
-          console.error(
-            '[live] auto capture failed:',
-            error instanceof Error ? error.message.slice(0, 200) : 'unknown error',
-          );
-        }
-        continue;
-      }
-      if (current.sessions.get(session.id) !== session) {
-        void deleteUpload(clip.uploadId);
-        continue;
-      }
-      auto.clips.push({
-        uploadId: clip.uploadId,
-        title: clip.title,
-        duration: clip.duration,
-        videoUrl: clip.videoUrl,
-        createdAt: Date.now(),
-      });
-      if (auto.clips.length > LIVE_AUTO_MAX_CLIPS) {
-        auto.clips.splice(0, auto.clips.length - LIVE_AUTO_MAX_CLIPS);
-      }
-    } catch (error) {
-      console.error(
-        '[live] auto-clip tick failed:',
-        error instanceof Error ? error.message.slice(0, 200) : 'unknown error',
-      );
-    } finally {
-      auto.sampling = false;
-    }
-  }
+  await Promise.all([...current.sessions.values()].map((session) => tickAutoClip(session)));
 }
 
 /** Turns auto-clip on or off and updates the window it uses. */

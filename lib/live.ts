@@ -1,11 +1,13 @@
-import { MAX_CLIP_SECONDS, MIN_CLIP_SECONDS } from './types';
+import { MIN_CLIP_SECONDS } from './types';
 
-export const LIVE_WINDOW_OPTIONS = [15, 30, 45] as const;
+export const LIVE_WINDOW_OPTIONS = [15, 30, 45, 60, 90, 120] as const;
 export const DEFAULT_LIVE_WINDOW_SECONDS = 30;
+export const LIVE_MAX_SESSIONS = 3;
 export const LIVE_MIN_CAPTURE_SECONDS = MIN_CLIP_SECONDS;
-export const LIVE_MAX_CAPTURE_SECONDS = MAX_CLIP_SECONDS;
+export const LIVE_MAX_WINDOW_SECONDS = 120;
+export const LIVE_MAX_CAPTURE_SECONDS = LIVE_MAX_WINDOW_SECONDS;
 export const LIVE_START_TIMEOUT_MS = 25_000;
-export const LIVE_BUFFER_KEEP_SECONDS = 120;
+export const LIVE_BUFFER_KEEP_SECONDS = LIVE_MAX_WINDOW_SECONDS + 30;
 export const LIVE_AUTO_FALLBACK_SECONDS = 40;
 export const LIVE_AUTO_COOLDOWN_SECONDS = 15;
 export const LIVE_AUTO_SPIKE_DB = 6;
@@ -153,6 +155,13 @@ export function checkLiveUrl(raw: unknown): LiveUrlCheck | LiveUrlError {
     url: parsed.toString(),
     title: `Live on ${host}`,
   };
+}
+
+export function formatLiveWindow(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return rest === 0 ? `${minutes}m` : `${minutes}m${rest}s`;
 }
 
 export function normalizeLiveWindow(raw: unknown): number {

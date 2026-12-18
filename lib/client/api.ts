@@ -189,8 +189,24 @@ export function getLiveStatus(
   return fetchLiveSession(`/api/live/status?id=${encodeURIComponent(id)}`, signal);
 }
 
-export function getActiveLiveSession(signal?: AbortSignal): Promise<LiveSessionInfo | null> {
-  return fetchLiveSession('/api/live/status', signal);
+export async function getActiveLiveSessions(signal?: AbortSignal): Promise<LiveSessionInfo[]> {
+  const response = await fetch('/api/live/sessions', {
+    method: 'GET',
+    cache: 'no-store',
+    signal,
+  });
+  if (response.status === 404) return [];
+  if (!response.ok) {
+    throw new Error(await responseError(response, 'Could not read the live streams.'));
+  }
+  const data = (await response.json()) as { sessions?: unknown };
+  if (!data || !Array.isArray(data.sessions)) {
+    throw new Error('Could not read the live streams. Try again.');
+  }
+  return data.sessions.filter(
+    (item): item is LiveSessionInfo =>
+      Boolean(item) && typeof item === 'object' && typeof (item as LiveSessionInfo).id === 'string',
+  );
 }
 
 export async function captureLiveClip(
