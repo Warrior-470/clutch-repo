@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
+    "build:node": "next build --webpack",
     "start": "next start",
+    "start:node": "next start -H 0.0.0.0 -p ${PORT:-3000}",
     "typecheck": "tsc --noEmit",
     "demo": "node scripts/make-demo.mjs"
   },
