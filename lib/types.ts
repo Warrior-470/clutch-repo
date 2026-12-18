@@ -88,6 +88,8 @@ export interface LiveSessionInfo {
   reconnecting?: boolean;
   /** True while Clutch cuts clips by itself. */
   autoClip?: boolean;
+  /** Seconds of recent stream each capture keeps. */
+  windowSeconds?: number;
   /** Clips cut by auto-clip during this session, oldest first. */
   autoClips?: LiveClipInfo[];
 }

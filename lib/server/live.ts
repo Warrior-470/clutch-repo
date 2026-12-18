@@ -279,6 +279,7 @@ async function buildInfo(session: LiveSession): Promise<LiveSessionInfo> {
     streamTitle: session.streamTitle,
     reconnecting: session.reconnecting || Boolean(session.reconnectTimer),
     autoClip: session.auto.enabled,
+    windowSeconds: session.auto.windowSeconds,
     autoClips: session.auto.clips.map((clip) => ({ ...clip })),
   };
 }
@@ -732,6 +733,19 @@ export async function getLiveSessionInfo(id: string): Promise<LiveSessionInfo | 
   const now = Date.now();
   session.lastSeenAt = now;
   return buildInfo(session);
+}
+
+/** Returns the newest running Twitch session so a new page or device can resume it. */
+export async function getActiveTwitchSessionInfo(): Promise<LiveSessionInfo | null> {
+  const sessions = [...store().sessions.values()];
+  for (let i = sessions.length - 1; i >= 0; i--) {
+    const session = sessions[i];
+    if (session.source !== 'twitch' || session.stopping) continue;
+    if (session.status !== 'live' && session.status !== 'connecting') continue;
+    session.lastSeenAt = Date.now();
+    return buildInfo(session);
+  }
+  return null;
 }
 
 export async function stopLiveSession(id: string): Promise<void> {

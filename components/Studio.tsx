@@ -15,6 +15,7 @@ import { useLiveCapture } from '@/lib/client/useLiveCapture';
 import { useStreamImport } from '@/lib/client/useStreamImport';
 import { demoMoments, demoSource } from '@/lib/demo';
 import { clampNumber, formatClipLength, formatTime } from '@/lib/captions';
+import { LIVE_AUTO_HISTORY_LIMIT } from '@/lib/live';
 import {
   MAX_CLIP_SECONDS,
   MIN_CLIP_SECONDS,
@@ -204,7 +205,7 @@ export default function Studio() {
           moments: nextMoments,
         },
         ...previous.filter((entry) => entry.uploadId !== uploadId),
-      ].slice(0, 6));
+      ].slice(0, LIVE_AUTO_HISTORY_LIMIT));
     },
     [applyAnalysis],
   );

@@ -5,6 +5,7 @@ import {
   checkLiveUrl,
   checkTwitchChannel,
   DEFAULT_LIVE_WINDOW_SECONDS,
+  LIVE_AUTO_HISTORY_LIMIT,
   LIVE_WINDOW_OPTIONS,
 } from '@/lib/live';
 import type { LiveClipInfo, LiveSessionInfo, Moment, StreamSource } from '@/lib/types';
@@ -12,6 +13,7 @@ import {
   analyzeUpload,
   captureLiveClip,
   discardUpload,
+  getActiveLiveSession,
   getLiveStatus,
   isAbortError,
   setLiveAuto,
@@ -102,10 +104,6 @@ export function useLiveCapture({
     return () => {
       mountedRef.current = false;
       startControllerRef.current?.abort();
-      const current = sessionRef.current;
-      if (current) {
-        void stopLiveStream(current.id).catch(() => {});
-      }
     };
   }, []);
 
@@ -146,9 +144,9 @@ export function useLiveCapture({
 
   const enqueueAutoClips = useCallback(
     (info: LiveSessionInfo) => {
-      if (!info.autoClips?.length) return;
+      const clips = (info.autoClips ?? []).slice(-LIVE_AUTO_HISTORY_LIMIT);
       let added = false;
-      for (const clip of info.autoClips) {
+      for (const clip of clips) {
         if (!clip || typeof clip.uploadId !== 'string') continue;
         if (seenAutoIdsRef.current.has(clip.uploadId)) continue;
         seenAutoIdsRef.current.add(clip.uploadId);
@@ -159,6 +157,36 @@ export function useLiveCapture({
     },
     [drainAutoQueue],
   );
+
+  // Restore an active Twitch session when this page opens on a new tab or device.
+  useEffect(() => {
+    const controller = new AbortController();
+    let cancelled = false;
+    void (async () => {
+      try {
+        const info = await getActiveLiveSession(controller.signal);
+        if (cancelled || !info || sessionRef.current || startControllerRef.current) return;
+        seenAutoIdsRef.current = new Set();
+        autoQueueRef.current = [];
+        sessionRef.current = info;
+        setSession(info);
+        if (
+          typeof info.windowSeconds === 'number' &&
+          (LIVE_WINDOW_OPTIONS as readonly number[]).includes(info.windowSeconds)
+        ) {
+          setWindowSecondsState(info.windowSeconds);
+        }
+        enqueueAutoClips(info);
+      } catch (error) {
+        if (cancelled || isAbortError(error)) return;
+        // The page still works when there is no live session to restore.
+      }
+    })();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [enqueueAutoClips]);
 
   // Poll the server while a stream is live so the buffer counter stays current
   // and an ended stream is detected without waiting for the next capture.
@@ -176,6 +204,20 @@ export function useLiveCapture({
       try {
         const next = await getLiveStatus(id, controller.signal);
         if (!cancelled && sessionRef.current?.id === id) {
+          if (next === null) {
+            const locallyStopping = stoppingRef.current;
+            sessionRef.current = null;
+            autoQueueRef.current = [];
+            if (mountedRef.current) {
+              setSession(null);
+              if (!locallyStopping) {
+                stoppingRef.current = false;
+                setStopping(false);
+                onToastRef.current('The live stream stopped.');
+              }
+            }
+            return;
+          }
           sessionRef.current = next;
           setSession(next);
           enqueueAutoClips(next);

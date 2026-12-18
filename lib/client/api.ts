@@ -162,19 +162,35 @@ export async function startLiveStream(
   return data;
 }
 
-export async function getLiveStatus(
-  id: string,
+async function fetchLiveSession(
+  url: string,
   signal?: AbortSignal,
-): Promise<LiveSessionInfo> {
-  const response = await fetch(`/api/live/status?id=${encodeURIComponent(id)}`, {
+): Promise<LiveSessionInfo | null> {
+  const response = await fetch(url, {
     method: 'GET',
     cache: 'no-store',
     signal,
   });
+  if (response.status === 404) return null;
   if (!response.ok) {
     throw new Error(await responseError(response, 'Could not read the live stream status.'));
   }
-  return (await response.json()) as LiveSessionInfo;
+  const data = (await response.json()) as LiveSessionInfo;
+  if (!data || typeof data.id !== 'string') {
+    throw new Error('Could not read the live stream response. Try again.');
+  }
+  return data;
+}
+
+export function getLiveStatus(
+  id: string,
+  signal?: AbortSignal,
+): Promise<LiveSessionInfo | null> {
+  return fetchLiveSession(`/api/live/status?id=${encodeURIComponent(id)}`, signal);
+}
+
+export function getActiveLiveSession(signal?: AbortSignal): Promise<LiveSessionInfo | null> {
+  return fetchLiveSession('/api/live/status', signal);
 }
 
 export async function captureLiveClip(

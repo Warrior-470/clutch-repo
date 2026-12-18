@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { isLiveSessionId } from '@/lib/live';
-import { getLiveSessionInfo } from '@/lib/server/live';
+import { getActiveTwitchSessionInfo, getLiveSessionInfo } from '@/lib/server/live';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -11,8 +11,13 @@ function jsonError(message: string, status: number): Response {
 
 export async function GET(req: NextRequest) {
   const id = req.nextUrl.searchParams.get('id');
-  if (!isLiveSessionId(id)) return jsonError('Invalid live session.', 400);
+  if (id !== null && !isLiveSessionId(id)) return jsonError('Invalid live session.', 400);
   try {
+    if (id === null) {
+      const active = await getActiveTwitchSessionInfo();
+      if (!active) return jsonError('No active live session.', 404);
+      return Response.json(active);
+    }
     const info = await getLiveSessionInfo(id);
     if (!info) return jsonError('This live session has ended. Start the live stream again.', 404);
     return Response.json(info);
