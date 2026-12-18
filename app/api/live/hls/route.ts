@@ -1,0 +1,230 @@
+import { NextRequest } from 'next/server';
+import { isWorkersRuntime } from '@/lib/server/runtime';
+import { TWITCH_USER_AGENT } from '@/lib/server/twitch';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+const MAX_PLAYLIST_BYTES = 2 * 1024 * 1024;
+const MAX_SEGMENT_BYTES = 40 * 1024 * 1024;
+const MAX_REDIRECTS = 4;
+
+function jsonError(message: string, status: number): Response {
+  return Response.json({ error: message }, { status });
+}
+
+function isPrivateHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  // Block IPv6 literals, including loopback, unique-local, link-local and mapped forms.
+  if (host.includes(':')) return true;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      a >= 224
+    );
+  }
+  return false;
+}
+
+function isAllowedStreamUrl(url: URL): boolean {
+  return (
+    (url.protocol === 'http:' || url.protocol === 'https:') && !isPrivateHost(url.hostname)
+  );
+}
+
+function proxied(url: string): string {
+  return `/api/live/hls?url=${encodeURIComponent(url)}`;
+}
+
+function rewritePlaylist(text: string, baseUrl: string): string {
+  const lines = text.split(/\r?\n/);
+  const out: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      out.push(line);
+      continue;
+    }
+    if (trimmed.startsWith('#')) {
+      out.push(
+        line.replace(/URI="([^"]+)"/g, (_match, uri: string) => {
+          try {
+            return `URI="${proxied(new URL(uri, baseUrl).toString())}"`;
+          } catch {
+            return _match;
+          }
+        }),
+      );
+    } else {
+      try {
+        out.push(proxied(new URL(trimmed, baseUrl).toString()));
+      } catch {
+        out.push(line);
+      }
+    }
+  }
+  return out.join('\n');
+}
+
+async function fetchUpstream(start: URL): Promise<{ response: Response; url: URL } | Response> {
+  let current = start;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const twitch = /(^|\.)(ttvnw\.net|twitch\.tv)$/i.test(current.hostname);
+    const headers: Record<string, string> = {
+      'User-Agent': TWITCH_USER_AGENT,
+      Accept: '*/*',
+    };
+    if (twitch) {
+      headers.Referer = 'https://player.twitch.tv/';
+      headers.Origin = 'https://player.twitch.tv';
+    }
+    let response: Response;
+    try {
+      response = await fetch(current.toString(), {
+        headers,
+        redirect: 'manual',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch {
+      return jsonError('Could not reach the live stream.', 504);
+    }
+    if (response.status >= 300 && response.status < 400 && response.status !== 304) {
+      const location = response.headers.get('location');
+      void response.body?.cancel().catch(() => {});
+      if (!location || hop === MAX_REDIRECTS) {
+        return jsonError('The live stream redirected too many times.', 502);
+      }
+      let next: URL;
+      try {
+        next = new URL(location, current);
+      } catch {
+        return jsonError('The live stream redirected to an invalid address.', 502);
+      }
+      if (!isAllowedStreamUrl(next)) {
+        return jsonError(
+          next.protocol === 'http:' || next.protocol === 'https:'
+            ? 'This stream address is not allowed.'
+            : 'Only http(s) HLS links are supported in the hosted preview.',
+          next.protocol === 'http:' || next.protocol === 'https:' ? 403 : 422,
+        );
+      }
+      current = next;
+      continue;
+    }
+    return { response, url: current };
+  }
+  return jsonError('The live stream redirected too many times.', 502);
+}
+
+async function readLimited(
+  response: Response,
+  limit: number,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  const declared = Number(response.headers.get('content-length') || 0);
+  if (Number.isFinite(declared) && declared > limit) {
+    void response.body?.cancel().catch(() => {});
+    return null;
+  }
+  if (!response.body) return new Uint8Array(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      void reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+/** Fetches HLS playlists and media segments for the browser in the hosted preview. */
+export async function GET(req: NextRequest) {
+  if (!isWorkersRuntime()) {
+    return jsonError('Live capture is handled by FFmpeg on this server.', 404);
+  }
+  const raw = req.nextUrl.searchParams.get('url') || '';
+  let target: URL;
+  try {
+    target = new URL(raw);
+  } catch {
+    return jsonError('Invalid stream URL.', 400);
+  }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+    return jsonError('Only http(s) HLS links are supported in the hosted preview.', 422);
+  }
+  if (isPrivateHost(target.hostname)) {
+    return jsonError('This stream address is not allowed.', 403);
+  }
+
+  const fetched = await fetchUpstream(target);
+  if (fetched instanceof Response) return fetched;
+  const { response: upstream, url: finalUrl } = fetched;
+  if (!upstream.ok) {
+    void upstream.body?.cancel().catch(() => {});
+    return jsonError(`The live stream returned status ${upstream.status}.`, 502);
+  }
+
+  const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+  const looksPlaylist =
+    contentType.includes('mpegurl') || finalUrl.pathname.toLowerCase().endsWith('.m3u8');
+  try {
+    const body = await readLimited(
+      upstream,
+      looksPlaylist ? MAX_PLAYLIST_BYTES : MAX_SEGMENT_BYTES,
+    );
+    if (!body) return jsonError('This stream response is too large.', 413);
+    // Some servers omit the HLS content type, so check the first line here too.
+    const head = new TextDecoder().decode(body.subarray(0, 16));
+    if (looksPlaylist || head.includes('#EXTM3U')) {
+      const text = new TextDecoder().decode(body);
+      if (!text.trimStart().startsWith('#EXTM3U')) {
+        return jsonError('This link is not an HLS playlist.', 422);
+      }
+      return new Response(rewritePlaylist(text, finalUrl.toString()), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/vnd.apple.mpegurl',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+    return new Response(body.buffer, {
+      status: 200,
+      headers: {
+        'Content-Type': contentType || 'video/mp2t',
+        'Cache-Control': 'no-store',
+      },
+    });
+  } catch {
+    return jsonError('Could not read the live stream.', 502);
+  }
+}

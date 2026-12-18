@@ -1,5 +1,10 @@
 import { NextRequest } from 'next/server';
+import { isWorkersRuntime } from '@/lib/server/runtime';
 import { LiveError, startLiveSession, stopLiveSession } from '@/lib/server/live';
+import { checkLiveUrl, checkTwitchChannel, normalizeLiveWindow } from '@/lib/live';
+import { resolveTwitchPlayback, TwitchError } from '@/lib/server/twitch';
+import { isSameOriginRequest } from '@/lib/server/request';
+import type { LiveSessionInfo } from '@/lib/types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -9,7 +14,67 @@ function jsonError(message: string, status: number): Response {
   return Response.json({ error: message }, { status });
 }
 
+/** Starts a browser-managed HLS session for the hosted Workers preview. */
+async function startHostedSession(body: Record<string, unknown>): Promise<Response> {
+  const wantsTwitch =
+    body.twitch !== undefined && body.twitch !== null && String(body.twitch).trim() !== '';
+  const windowSeconds = normalizeLiveWindow(body.windowSeconds);
+  const id = crypto.randomUUID();
+  const base: LiveSessionInfo = {
+    id,
+    title: '',
+    status: 'connecting',
+    bufferedSeconds: 0,
+    ready: false,
+    reconnecting: false,
+    autoClip: body.autoClip === true,
+    autoCutting: false,
+    windowSeconds,
+    autoClips: [],
+  };
+
+  if (wantsTwitch) {
+    const parsed = checkTwitchChannel(body.twitch);
+    if (!parsed.ok) return jsonError(parsed.error, 422);
+    try {
+      const resolved = await resolveTwitchPlayback(parsed.channel);
+      return Response.json({
+        ...base,
+        title: `Twitch · ${resolved.displayName || parsed.channel}`,
+        source: 'twitch',
+        twitchChannel: parsed.channel,
+        streamTitle: resolved.streamTitle,
+        playbackUrl: resolved.url,
+        expiresAt: resolved.expiresAt,
+      } satisfies LiveSessionInfo);
+    } catch (error) {
+      if (error instanceof TwitchError) return jsonError(error.message, error.status);
+      return jsonError('Could not reach Twitch. Check the connection and try again.', 502);
+    }
+  }
+
+  const checked = checkLiveUrl(body.url);
+  if (!checked.ok) return jsonError(checked.error, 422);
+  const protocol = new URL(checked.url).protocol;
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    return jsonError(
+      'The hosted preview can clip HLS live streams. Use an http(s) .m3u8 link or a Twitch channel.',
+      422,
+    );
+  }
+  return Response.json({
+    ...base,
+    title: checked.title,
+    source: 'url',
+    playbackUrl: checked.url,
+  } satisfies LiveSessionInfo);
+}
+
 export async function POST(req: NextRequest) {
+  const workers = isWorkersRuntime();
+  if (workers && !isSameOriginRequest(req)) {
+    return jsonError('This route is only available inside Clutch.', 403);
+  }
   let body: unknown;
   try {
     body = await req.json();
@@ -17,6 +82,10 @@ export async function POST(req: NextRequest) {
     return jsonError('Invalid live stream request.', 400);
   }
   if (!body || typeof body !== 'object') return jsonError('Invalid live stream request.', 400);
+
+  if (workers) {
+    return startHostedSession(body as Record<string, unknown>);
+  }
 
   try {
     const info = await startLiveSession(

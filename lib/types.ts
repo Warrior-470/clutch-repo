@@ -98,6 +98,10 @@ export interface LiveSessionInfo {
   windowSeconds?: number;
   /** Clips cut by auto-clip during this session, oldest first. */
   autoClips?: LiveClipInfo[];
+  /** HLS URL for browser-managed live capture in the hosted preview. */
+  playbackUrl?: string;
+  /** Time in ms when a Twitch playback URL expires. */
+  expiresAt?: number;
 }
 
 export interface LiveCaptureResponse {
@@ -124,6 +128,8 @@ export interface ExportRequest {
   /** Absolute stream times. The server clips them to the chosen range. */
   cues: Cue[];
   title: string;
+  /** Source video URL, used by the browser export in the hosted preview. */
+  videoUrl?: string;
   /** Top header text on the clip. Defaults to "CLUTCH / HIGHLIGHT NN". */
   header?: string;
   rank: number;

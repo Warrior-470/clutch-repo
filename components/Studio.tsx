@@ -251,13 +251,25 @@ export default function Studio() {
     captureLive,
     toggleAutoClip,
     setWindowSeconds: setLiveWindowSeconds,
+    releaseHostedClip,
   } = useLiveCapture({
     currentUploadId: source.uploadId,
     onCaptured: applyAnalysis,
     onAutoCaptured: handleAutoCaptured,
+    onAutoClipRemoved: (uploadId) =>
+      setAutoHistory((previous) => previous.filter((entry) => entry.uploadId !== uploadId)),
     onStarted: handleLiveStarted,
     onToast: showToast,
   });
+
+  const autoHistoryIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const current = new Set(autoHistory.map((entry) => entry.uploadId));
+    for (const uploadId of autoHistoryIdsRef.current) {
+      if (!current.has(uploadId)) releaseHostedClip(uploadId);
+    }
+    autoHistoryIdsRef.current = current;
+  }, [autoHistory, releaseHostedClip]);
 
   useEffect(() => {
     return () => {
@@ -498,6 +510,7 @@ export default function Studio() {
       captionStyle: styleId,
       cues: selectedMoment.cues,
       title: clipTitle.trim() || selectedMoment.title,
+      videoUrl: source.videoUrl,
       header: clipHeader,
       rank: selectedIndex + 1,
       score: selectedMoment.score,
@@ -506,6 +519,7 @@ export default function Studio() {
   }, [
     source.kind,
     source.uploadId,
+    source.videoUrl,
     clipStart,
     clipEnd,
     layout,

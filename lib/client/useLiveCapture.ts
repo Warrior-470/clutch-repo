@@ -15,12 +15,15 @@ import {
   discardUpload,
   getActiveLiveSessions,
   getLiveStatus,
+  getRuntimeMode,
   isAbortError,
   setLiveAuto,
   startLiveStream,
   stopLiveStream,
+  type AppRuntime,
   type StartLiveInput,
 } from '@/lib/client/api';
+import { HostedLiveSession } from '@/lib/client/hosted-live';
 
 export interface StartLiveRequest {
   kind: 'twitch' | 'url';
@@ -34,8 +37,17 @@ interface UseLiveCaptureOptions {
   onCaptured: (source: StreamSource, moments: Moment[], sessionId: string) => void;
   /** Called for each clip that auto-clip cut and Clutch finished reading. Returns true when it opened in the Studio. */
   onAutoCaptured: (source: StreamSource, moments: Moment[], sessionId: string) => boolean;
+  /** Called when the hosted live engine drops an auto clip from its history. */
+  onAutoClipRemoved?: (uploadId: string) => void;
   onStarted: () => void;
   onToast: (message: string) => void;
+}
+
+interface HostedClipEntry {
+  url: string;
+  sessionId: string;
+  manual: boolean;
+  retired: boolean;
 }
 
 function momentCountLabel(count: number): string {
@@ -72,10 +84,14 @@ export function useLiveCapture({
   currentUploadId,
   onCaptured,
   onAutoCaptured,
+  onAutoClipRemoved,
   onStarted,
   onToast,
 }: UseLiveCaptureOptions) {
   const [sessions, setSessions] = useState<LiveSessionInfo[]>([]);
+  const [runtime, setRuntime] = useState<AppRuntime | null>(null);
+  const runtimeRef = useRef<AppRuntime | null>(null);
+  const hostedEnginesRef = useRef<Map<string, HostedLiveSession>>(new Map());
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   const [capturingIds, setCapturingIds] = useState<Set<string>>(() => new Set());
@@ -84,6 +100,8 @@ export function useLiveCapture({
 
   const sessionsRef = useRef<LiveSessionInfo[]>([]);
   const currentUploadIdRef = useRef(currentUploadId);
+  const hostedClipsRef = useRef<Map<string, HostedClipEntry>>(new Map());
+  const activeUploadIdRef = useRef<string | undefined>(currentUploadId);
   const startControllerRef = useRef<AbortController | null>(null);
   const capturingIdsRef = useRef<Set<string>>(new Set());
   const stoppingIdsRef = useRef<Set<string>>(new Set());
@@ -96,6 +114,7 @@ export function useLiveCapture({
   const autoQueueRef = useRef<Array<{ sessionId: string; clip: LiveClipInfo }>>([]);
   const autoProcessingRef = useRef(false);
   const onAutoCapturedRef = useRef(onAutoCaptured);
+  const onAutoClipRemovedRef = useRef(onAutoClipRemoved);
   const onToastRef = useRef(onToast);
 
   const commitSessions = useCallback((next: LiveSessionInfo[]) => {
@@ -121,11 +140,82 @@ export function useLiveCapture({
 
   useEffect(() => {
     onAutoCapturedRef.current = onAutoCaptured;
+    onAutoClipRemovedRef.current = onAutoClipRemoved;
     onToastRef.current = onToast;
-  }, [onAutoCaptured, onToast]);
+  }, [onAutoCaptured, onAutoClipRemoved, onToast]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getRuntimeMode()
+      .then((mode) => {
+        if (cancelled) return;
+        runtimeRef.current = mode;
+        setRuntime(mode);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const engine of hostedEnginesRef.current.values()) engine.stop();
+      hostedEnginesRef.current.clear();
+      for (const entry of hostedClipsRef.current.values()) URL.revokeObjectURL(entry.url);
+      hostedClipsRef.current.clear();
+    };
+  }, []);
+
+  const registerHostedClip = useCallback(
+    (clip: { uploadId: string; videoUrl: string }, sessionId: string, manual: boolean) => {
+      hostedClipsRef.current.set(clip.uploadId, {
+        url: clip.videoUrl,
+        sessionId,
+        manual,
+        retired: false,
+      });
+    },
+    [],
+  );
+
+  const retireHostedClip = useCallback((uploadId: string) => {
+    const entry = hostedClipsRef.current.get(uploadId);
+    if (!entry) return;
+    entry.retired = true;
+    if (activeUploadIdRef.current === uploadId) return;
+    hostedClipsRef.current.delete(uploadId);
+    URL.revokeObjectURL(entry.url);
+  }, []);
+
+  const retireSessionHostedClips = useCallback((sessionId: string) => {
+    for (const [uploadId, entry] of [...hostedClipsRef.current]) {
+      if (entry.sessionId !== sessionId) continue;
+      entry.retired = true;
+      if (activeUploadIdRef.current !== uploadId) {
+        hostedClipsRef.current.delete(uploadId);
+        URL.revokeObjectURL(entry.url);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     currentUploadIdRef.current = currentUploadId;
+    const previous = activeUploadIdRef.current;
+    activeUploadIdRef.current = currentUploadId;
+    if (previous && previous !== currentUploadId) {
+      const prev = hostedClipsRef.current.get(previous);
+      if (prev && (prev.manual || prev.retired)) {
+        hostedClipsRef.current.delete(previous);
+        URL.revokeObjectURL(prev.url);
+      }
+    }
+    for (const [uploadId, entry] of [...hostedClipsRef.current]) {
+      if (entry.retired && uploadId !== currentUploadId) {
+        hostedClipsRef.current.delete(uploadId);
+        URL.revokeObjectURL(entry.url);
+      }
+    }
   }, [currentUploadId]);
 
   useEffect(() => {
@@ -196,6 +286,7 @@ export function useLiveCapture({
 
   // Restore active live sessions when this page opens on a new tab or device.
   useEffect(() => {
+    if (runtime !== 'node') return;
     const controller = new AbortController();
     let cancelled = false;
     void (async () => {
@@ -230,7 +321,7 @@ export function useLiveCapture({
       cancelled = true;
       controller.abort();
     };
-  }, [commitSessions, enqueueAutoClips]);
+  }, [runtime, commitSessions, enqueueAutoClips]);
 
   // Poll every active stream so each buffer counter stays current and ended
   // streams are detected without waiting for the next capture.
@@ -240,7 +331,7 @@ export function useLiveCapture({
     .join(',');
 
   useEffect(() => {
-    if (!activeKey) return;
+    if (!activeKey || runtime !== 'node') return;
 
     let cancelled = false;
     let busy = false;
@@ -298,7 +389,7 @@ export function useLiveCapture({
       controller.abort();
       window.clearInterval(timer);
     };
-  }, [activeKey, commitSessions, enqueueAutoClips]);
+  }, [activeKey, runtime, commitSessions, enqueueAutoClips]);
 
   const setWindowSeconds = useCallback(
     (seconds: number, sessionId?: string) => {
@@ -310,6 +401,10 @@ export function useLiveCapture({
       if (!current) return;
       const optimistic: LiveSessionInfo = { ...current, windowSeconds: seconds };
       commitSessions(replaceSession(sessionsRef.current, optimistic));
+      if (runtimeRef.current === 'workers') {
+        hostedEnginesRef.current.get(sessionId)?.setWindow(seconds);
+        return;
+      }
       void setLiveAuto(sessionId, { windowSeconds: seconds })
         .then((info) => {
           if (!mountedRef.current) return;
@@ -359,13 +454,68 @@ export function useLiveCapture({
       setStarting(true);
 
       try {
+        const mode = runtimeRef.current ?? (await getRuntimeMode());
+        runtimeRef.current = mode;
         const info = await startLiveStream(payload, controller.signal);
         if (controller.signal.aborted) {
-          void stopLiveStream(info.id).catch(() => {});
+          if (mode !== 'workers') void stopLiveStream(info.id).catch(() => {});
           return;
         }
         if (!mountedRef.current) {
-          void stopLiveStream(info.id).catch(() => {});
+          if (mode !== 'workers') void stopLiveStream(info.id).catch(() => {});
+          return;
+        }
+        if (mode === 'workers') {
+          if (!info.playbackUrl) throw new Error('The live stream did not return a playback URL.');
+          const sessionId = info.id;
+          const engine = new HostedLiveSession(info, {
+            onUpdate: (next) => {
+              if (!mountedRef.current) return;
+              if (!hostedEnginesRef.current.has(next.id)) return;
+              if (stoppingIdsRef.current.has(next.id)) return;
+              commitSessions(replaceSession(sessionsRef.current, next));
+            },
+            onAutoClip: (result) => {
+              if (
+                !mountedRef.current ||
+                !hostedEnginesRef.current.has(sessionId) ||
+                stoppingIdsRef.current.has(sessionId)
+              ) {
+                URL.revokeObjectURL(result.videoUrl);
+                return;
+              }
+              registerHostedClip(result, sessionId, false);
+              const nextSource = clipSourceFromAnalysis(result, result.analysis);
+              const applied = onAutoCapturedRef.current(
+                nextSource,
+                result.analysis.moments,
+                sessionId,
+              );
+              const sessionTitle =
+                sessionsRef.current.find((session) => session.id === sessionId)?.title ??
+                'another stream';
+              onToastRef.current(
+                applied
+                  ? `Auto clip ready. ${momentCountLabel(result.analysis.moments.length)} found. Top score ${result.analysis.moments[0].score}.`
+                  : `Auto clip ready from ${sessionTitle}. Open it from the auto clips list.`,
+              );
+            },
+            onAutoClipEvicted: (uploadId) => {
+              onAutoClipRemovedRef.current?.(uploadId);
+              retireHostedClip(uploadId);
+            },
+          });
+          hostedEnginesRef.current.set(sessionId, engine);
+          const initialInfo = engine.info();
+          const currentSessions = sessionsRef.current;
+          commitSessions(
+            currentSessions.some((session) => session.id === sessionId)
+              ? replaceSession(currentSessions, initialInfo)
+              : [...currentSessions, initialInfo],
+          );
+          engine.start();
+          onStarted();
+          onToast('Live stream connected. Buffer is filling.');
           return;
         }
         const existing = sessionsRef.current;
@@ -398,7 +548,15 @@ export function useLiveCapture({
         }
       }
     },
-    [windowSeconds, onStarted, onToast, commitSessions, enqueueAutoClips],
+    [
+      windowSeconds,
+      onStarted,
+      onToast,
+      commitSessions,
+      enqueueAutoClips,
+      registerHostedClip,
+      retireHostedClip,
+    ],
   );
 
   const cancelStart = useCallback(() => {
@@ -420,6 +578,15 @@ export function useLiveCapture({
       const optimistic: LiveSessionInfo = { ...current, autoClip: enable };
       commitSessions(replaceSession(sessionsRef.current, optimistic));
       try {
+        if (runtimeRef.current === 'workers') {
+          hostedEnginesRef.current.get(id)?.setAutoClip(enable);
+          onToast(
+            enable
+              ? 'Auto-clip is on. Clutch cuts clips by itself while you watch.'
+              : 'Auto-clip is off.',
+          );
+          return;
+        }
         const info = await setLiveAuto(id, {
           enabled: enable,
           windowSeconds: current.windowSeconds ?? windowSeconds,
@@ -456,7 +623,14 @@ export function useLiveCapture({
       markStopping(id, true);
       autoQueueRef.current = autoQueueRef.current.filter((item) => item.sessionId !== id);
       try {
-        await stopLiveStream(id);
+        if (runtimeRef.current === 'workers') {
+          const engine = hostedEnginesRef.current.get(id);
+          engine?.stop();
+          hostedEnginesRef.current.delete(id);
+          retireSessionHostedClips(id);
+        } else {
+          await stopLiveStream(id);
+        }
       } catch (error) {
         markStopping(id, false);
         onToast(
@@ -471,7 +645,7 @@ export function useLiveCapture({
       markCapturing(id, false);
       onToast(`${current.title} stopped.`);
     },
-    [commitSessions, markCapturing, markStopping, onToast],
+    [commitSessions, markCapturing, markStopping, onToast, retireSessionHostedClips],
   );
 
   const captureLive = useCallback(
@@ -485,6 +659,32 @@ export function useLiveCapture({
 
       markCapturing(id, true);
       const seconds = current.windowSeconds ?? windowSeconds;
+      if (runtimeRef.current === 'workers') {
+        try {
+          const engine = hostedEnginesRef.current.get(id);
+          if (!engine) throw new Error('This live session has ended. Start the live stream again.');
+          const result = await engine.capture(seconds);
+          if (!mountedRef.current || hostedEnginesRef.current.get(id) !== engine) {
+            URL.revokeObjectURL(result.videoUrl);
+            return;
+          }
+          registerHostedClip(result, id, true);
+          const nextSource = clipSourceFromAnalysis(result, result.analysis);
+          onCaptured(nextSource, result.analysis.moments, id);
+          onToast(
+            `Live clip captured. ${momentCountLabel(result.analysis.moments.length)} found. Top score ${result.analysis.moments[0].score}.`,
+          );
+        } catch (error) {
+          onToast(
+            error instanceof Error && error.message
+              ? error.message
+              : 'Could not capture this live moment. Try again.',
+          );
+        } finally {
+          markCapturing(id, false);
+        }
+        return;
+      }
       let capturedId: string | undefined;
       try {
         let captured: Awaited<ReturnType<typeof captureLiveClip>>;
@@ -527,7 +727,7 @@ export function useLiveCapture({
         markCapturing(id, false);
       }
     },
-    [windowSeconds, onCaptured, onToast, markCapturing],
+    [windowSeconds, onCaptured, onToast, markCapturing, registerHostedClip],
   );
 
   return {
@@ -543,5 +743,6 @@ export function useLiveCapture({
     captureLive,
     toggleAutoClip,
     setWindowSeconds,
+    releaseHostedClip: retireHostedClip,
   };
 }

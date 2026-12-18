@@ -8,6 +8,36 @@ import type {
 
 const UPLOAD_TIMEOUT_MS = 20 * 60_000;
 
+export type AppRuntime = 'node' | 'workers';
+
+let runtimePromise: Promise<AppRuntime> | null = null;
+let knownRuntime: AppRuntime | null = null;
+
+async function fetchRuntimeMode(): Promise<AppRuntime> {
+  const response = await fetch('/api/health', { cache: 'no-store' });
+  if (!response.ok) throw new Error('Health check failed');
+  const payload = (await response.json()) as { runtime?: unknown };
+  return payload.runtime === 'workers' ? 'workers' : 'node';
+}
+
+/** Tells whether the page talks to a Node server or the hosted Workers preview. */
+export function getRuntimeMode(): Promise<AppRuntime> {
+  if (!runtimePromise) {
+    runtimePromise = fetchRuntimeMode()
+      .catch(() => fetchRuntimeMode())
+      .then((mode) => {
+        knownRuntime = mode;
+        return mode;
+      })
+      .catch(() => {
+        runtimePromise = null;
+        knownRuntime = null;
+        throw new Error('Could not reach Clutch. Check your connection and try again.');
+      });
+  }
+  return runtimePromise;
+}
+
 function abortError(): DOMException {
   return new DOMException('The request was cancelled.', 'AbortError');
 }
@@ -110,6 +140,11 @@ export async function analyzeUpload(uploadId: string, signal: AbortSignal): Prom
 }
 
 export async function renderClip(request: ExportRequest): Promise<{ blob: Blob; fileName: string }> {
+  const mode = await getRuntimeMode();
+  if (mode === 'workers') {
+    const { renderClipInBrowser } = await import('@/lib/client/browser-media');
+    return renderClipInBrowser(request);
+  }
   const response = await fetch('/api/export', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -129,6 +164,7 @@ export async function renderClip(request: ExportRequest): Promise<{ blob: Blob; 
 
 /** Best-effort deletion of a stored upload. */
 export function discardUpload(uploadId: string): void {
+  if (knownRuntime === 'workers') return;
   void fetch(`/api/upload?id=${encodeURIComponent(uploadId)}`, {
     method: 'DELETE',
     keepalive: true,
