@@ -114,6 +114,10 @@ export async function POST(req: NextRequest) {
   const wantCaptions = request.captions === true && cues.length > 0;
   const rank = clampNumber(Math.round(Number(request.rank) || 1), 1, 99);
   const score = clampNumber(Math.round(Number(request.score) || 0), 0, 99);
+  const header =
+    typeof request.header === 'string'
+      ? request.header.replace(/\s+/g, ' ').trim().slice(0, 32)
+      : undefined;
 
   const workDir = await mkdtemp(path.join(os.tmpdir(), 'clutch-export-'));
 
@@ -152,7 +156,7 @@ export async function POST(req: NextRequest) {
           copyFile(path.join(FONTS_DIR, file), path.join(fontsOut, file)),
         ),
       );
-      const ass = buildAss({ clipStart: start, clipEnd: end, cues, styleId, rank, score });
+      const ass = buildAss({ clipStart: start, clipEnd: end, cues, styleId, rank, score, header });
       await writeFile(path.join(workDir, 'captions.ass'), ass, 'utf8');
       filters.push(`[vbase]ass=captions.ass:fontsdir=fonts[v]`);
     } else {

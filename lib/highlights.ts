@@ -425,36 +425,227 @@ function scoreWindow(
   };
 }
 
-function chooseTitle(
-  winCues: CueWithWeight[],
-  usedTitles: Set<string>,
-  fallbackIndex: number,
+const TAG_TITLES: Record<string, string[]> = {
+  'Big laugh': ['YOU HAVE TO HEAR THIS', 'BIG LAUGH'],
+  'Loud reaction': ['LOOK AT THAT REACTION', 'WHAT A MOMENT'],
+  'Big reaction': ['LOOK AT THAT REACTION', 'WHAT A MOMENT'],
+  'Clutch moment': ['CLUTCH PLAY', 'WHAT A FINISH'],
+  'Clutch finish': ['CLUTCH FINISH', 'WHAT A FINISH'],
+  'Clutch play': ['CLUTCH PLAY', 'WHAT A FINISH'],
+  'Hype moment': ['HYPE MOMENT', 'TURN THE VOLUME UP'],
+  'Energy spike': ['PEAK ENERGY', 'PURE CHAOS'],
+  'Peak moment': ['THIS IS THE ONE', 'WHAT A MOMENT'],
+  'Fast pace': ['FAST AND FURIOUS', 'THIS IS THE ONE'],
+  'High energy': ['PEAK ENERGY', 'PURE CHAOS'],
+  'Tactical': ['BIG BRAIN PLAY', 'THIS IS THE ONE'],
+  'Comeback': ['THE COMEBACK STARTS HERE', 'WHAT A COMEBACK'],
+  'Reaction peak': ['LOOK AT THAT REACTION', 'WHAT A MOMENT'],
+  'Loud moment': ['TURN THE VOLUME UP', 'WHAT A MOMENT'],
+};
+
+/** Builds a title phrase from one cue, or null when the phrase is too short. */
+function phraseForCue(
+  item: CueWithWeight,
   weighted: WeightedWord[],
   display: string[],
   windowStart: number,
   windowEnd: number,
-): string {
-  const sorted = [...winCues].sort((a, b) => b.weight - a.weight || a.cue.start - b.cue.start);
-  for (const item of sorted) {
-    const startIdx = item.firstIndex;
-    if (startIdx < 0 || startIdx >= weighted.length) continue;
-    if (weighted[startIdx].start < windowStart - 0.05 || weighted[startIdx].start >= windowEnd) continue;
+): string | null {
+  const startIdx = item.firstIndex;
+  if (startIdx < 0 || startIdx >= weighted.length) return null;
+  if (weighted[startIdx].start < windowStart - 0.05 || weighted[startIdx].start >= windowEnd) return null;
 
-    // Grow the strongest phrase up to five words so titles read like a full line.
-    const parts: string[] = [];
-    for (let k = startIdx; k < weighted.length && parts.length < 5; k++) {
-      const word = weighted[k];
-      if (word.start >= windowEnd - 0.02) break;
-      if (parts.length > 0 && word.start - weighted[k - 1].end > 0.55) break;
-      const candidate = [...parts, display[k] ?? ''].join(' ');
-      if (parts.length > 0 && candidate.length > 42) break;
-      const nextWord = display[k] ?? '';
-      parts.push(nextWord);
-      if (/[.!?]$/.test(nextWord)) break;
+  // Grow the strongest phrase up to five words so titles read like a full line.
+  const parts: string[] = [];
+  for (let k = startIdx; k < weighted.length && parts.length < 5; k++) {
+    const word = weighted[k];
+    if (word.start >= windowEnd - 0.02) break;
+    if (parts.length > 0 && word.start - weighted[k - 1].end > 0.55) break;
+    const candidate = [...parts, display[k] ?? ''].join(' ');
+    if (parts.length > 0 && candidate.length > 42) break;
+    const nextWord = display[k] ?? '';
+    parts.push(nextWord);
+    if (/[.!?]$/.test(nextWord)) break;
+  }
+  let title = parts.join(' ').replace(/[.,;:]+$/, '').trim();
+  if (title.length > 42) title = parts.slice(0, 4).join(' ').replace(/[.,;:]+$/, '').trim();
+  if (parts.length >= 2 && title.length >= 8) return title;
+  return null;
+}
+
+function endsSentence(raw: string): boolean {
+  return /[.!?]["')\]]*$/.test(raw.trim());
+}
+
+function endsClause(raw: string): boolean {
+  return /[,;:]["')\]]*$/.test(raw.trim());
+}
+
+interface TitlePool {
+  /** Complete sentences and clauses from the window, strongest first. */
+  complete: string[];
+  /** Phrases cut from single cues. Used only when no complete phrase exists. */
+  phrases: string[];
+}
+
+/** Complete sentences and clauses inside the window, strongest first. */
+function completePhraseCandidates(
+  weighted: WeightedWord[],
+  display: string[],
+  windowStart: number,
+  windowEnd: number,
+): string[] {
+  const indices: number[] = [];
+  for (let i = 0; i < weighted.length; i++) {
+    if (weighted[i].start >= windowStart - 0.05 && weighted[i].start < windowEnd) indices.push(i);
+  }
+  if (indices.length === 0) return [];
+
+  const prevIdx = indices[0] - 1;
+  const firstStartsClean =
+    prevIdx < 0 ||
+    endsSentence(weighted[prevIdx].raw) ||
+    endsClause(weighted[prevIdx].raw) ||
+    weighted[indices[0]].start - weighted[prevIdx].end > 0.55;
+
+  interface Segment {
+    words: number[];
+    startsClean: boolean;
+    endsClean: boolean;
+    weight: number;
+  }
+  const segments: Segment[] = [];
+  let current: Segment = { words: [], startsClean: firstStartsClean, endsClean: false, weight: 0 };
+  for (const idx of indices) {
+    const word = weighted[idx];
+    if (current.words.length > 0) {
+      const previous = weighted[current.words[current.words.length - 1]];
+      if (word.start - previous.end > 0.55) {
+        current.endsClean = true;
+        segments.push(current);
+        current = { words: [], startsClean: true, endsClean: false, weight: 0 };
+      }
     }
-    let title = parts.join(' ').replace(/[.,;:]+$/, '').trim();
-    if (title.length > 42) title = parts.slice(0, 4).join(' ').replace(/[.,;:]+$/, '').trim();
-    if (parts.length >= 2 && title.length >= 8 && !usedTitles.has(title)) {
+    current.words.push(idx);
+    current.weight += Math.max(0, word.signal);
+    if (endsSentence(word.raw) || endsClause(word.raw)) {
+      current.endsClean = true;
+      segments.push(current);
+      current = { words: [], startsClean: true, endsClean: false, weight: 0 };
+    }
+  }
+  if (current.words.length > 0) segments.push(current);
+
+  const scored: Array<{ text: string; weight: number; order: number }> = [];
+  segments.forEach((segment, order) => {
+    if (!segment.startsClean || !segment.endsClean || segment.words.length < 2) return;
+    const text = segment.words
+      .map((idx) => display[idx] ?? '')
+      .filter(Boolean)
+      .join(' ');
+    if (text.length < 8 || text.length > 42) return;
+    scored.push({ text, weight: segment.weight, order });
+  });
+  scored.sort((a, b) => b.weight - a.weight || a.order - b.order);
+  const out: string[] = [];
+  for (const item of scored) {
+    if (!out.includes(item.text)) out.push(item.text);
+  }
+  return out;
+}
+
+/** Complete phrases first, then phrases cut from single cues, strongest first. */
+function titleCandidates(
+  winCues: CueWithWeight[],
+  weighted: WeightedWord[],
+  display: string[],
+  windowStart: number,
+  windowEnd: number,
+): TitlePool {
+  const complete = completePhraseCandidates(weighted, display, windowStart, windowEnd);
+  const sorted = [...winCues].sort((a, b) => b.weight - a.weight || a.cue.start - b.cue.start);
+  const phrases: string[] = [];
+  for (const item of sorted) {
+    const phrase = phraseForCue(item, weighted, display, windowStart, windowEnd);
+    if (phrase && !phrases.includes(phrase)) phrases.push(phrase);
+  }
+  return { complete, phrases };
+}
+
+function cleanTitleText(value: string): string {
+  return value.replace(/\s+/g, ' ').replace(/[.,;:]+$/, '').trim().toUpperCase().slice(0, 42).trim();
+}
+
+/**
+ * Up to three distinct title options: complete transcript phrases, one tag-based
+ * hook, and fallback titles. Cut-off cue phrases are never added as suggestions.
+ */
+function recommendedTitlesFor(
+  pool: TitlePool,
+  primary: string,
+  tags: string[],
+  fallbackIndex: number,
+): string[] {
+  const out: string[] = [];
+  const add = (value: string) => {
+    const clean = cleanTitleText(value);
+    if (clean.length < 3 || out.includes(clean)) return;
+    out.push(clean);
+  };
+  add(primary);
+  for (const candidate of pool.complete) {
+    if (out.length >= 2) break;
+    add(candidate);
+  }
+  let hookAdded = false;
+  for (const tag of tags) {
+    for (const option of TAG_TITLES[tag] ?? []) {
+      if (out.length >= 3) break;
+      const before = out.length;
+      add(option);
+      if (out.length > before) {
+        hookAdded = true;
+        break;
+      }
+    }
+    if (hookAdded || out.length >= 3) break;
+  }
+  for (const candidate of pool.complete) {
+    if (out.length >= 3) break;
+    add(candidate);
+  }
+  for (let i = 0; out.length < 3 && i < FALLBACK_TITLES.length; i++) {
+    add(FALLBACK_TITLES[(fallbackIndex + i) % FALLBACK_TITLES.length]);
+  }
+  return out.slice(0, 3);
+}
+
+/** Up to three top header labels built from the moment tags. */
+function recommendedHeadersFor(tags: string[]): string[] {
+  const out: string[] = [];
+  const add = (label: string) => {
+    const clean = label
+      .replace(/[^A-Za-z0-9 '&!?-]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toUpperCase()
+      .slice(0, 22)
+      .trim();
+    if (!clean) return;
+    const full = `CLUTCH / ${clean}`;
+    if (!out.includes(full)) out.push(full);
+  };
+  for (const tag of tags) {
+    if (out.length >= 3) break;
+    add(tag);
+  }
+  if (out.length < 2) add('HIGHLIGHT');
+  return out.slice(0, 3);
+}
+
+function chooseTitle(pool: TitlePool, usedTitles: Set<string>, fallbackIndex: number): string {
+  for (const title of [...pool.complete, ...pool.phrases]) {
+    if (!usedTitles.has(title)) {
       usedTitles.add(title);
       return title;
     }
@@ -551,12 +742,14 @@ function energyFallback(duration: number, energy: number[], step: number): Momen
       const pacing = clampNumber(Math.round(62 + e.avg * 24), 55, 94);
       const score = clampNumber(Math.round(hook * 0.32 + energyScore * 0.26 + emotion * 0.26 + pacing * 0.16), 60, 97);
       const tags = value > 0.75 ? ['Energy spike', 'Loud moment'] : ['Peak moment', 'Energy spike'];
-      const title = chooseTitle([], usedTitles, idx, [], [], 0, 0);
+      const title = chooseTitle({ complete: [], phrases: [] }, usedTitles, idx);
       return {
         id: `moment-${idx + 1}`,
         start,
         end,
         title,
+        recommendedTitles: recommendedTitlesFor({ complete: [], phrases: [] }, title, tags, idx),
+        recommendedHeaders: recommendedHeadersFor(tags),
         summary: summaryFor(tags),
         tags,
         score,
@@ -635,12 +828,15 @@ export function findMoments(input: FindMomentsInput): Moment[] {
       const start = c.start;
       const end = c.end;
       const winCues = allCues.filter(({ cue }) => cue.end > start + 0.08 && cue.start < end - 0.08);
-      const title = chooseTitle(winCues, usedTitles, idx, weighted, display, start, end);
+      const pool = titleCandidates(winCues, weighted, display, start, end);
+      const title = chooseTitle(pool, usedTitles, idx);
       return {
         id: `moment-${idx + 1}`,
         start: Number(start.toFixed(1)),
         end: Number(end.toFixed(1)),
         title,
+        recommendedTitles: recommendedTitlesFor(pool, title, c.tags, idx),
+        recommendedHeaders: recommendedHeadersFor(c.tags),
         summary: summaryFor(c.tags),
         tags: c.tags,
         score: c.score,

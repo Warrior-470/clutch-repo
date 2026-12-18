@@ -19,6 +19,9 @@ import type {
 
 interface ClipSettingsProps {
   moment: Moment;
+  header: string;
+  recommendedTitles: string[];
+  recommendedHeaders: string[];
   title: string;
   clipStart: number;
   clipEnd: number;
@@ -30,6 +33,8 @@ interface ClipSettingsProps {
   hasCues: boolean;
   exporting: boolean;
   onTitleChange: (value: string) => void;
+  onHeaderChange: (value: string) => void;
+  onHeaderBlur: () => void;
   onTitleBlur: () => void;
   onLayoutChange: (value: FrameLayout) => void;
   onFocusChange: (value: number) => void;
@@ -50,6 +55,9 @@ const FACTOR_ROWS: Array<{ key: 'hook' | 'energy' | 'emotion' | 'pacing'; label:
 
 export default function ClipSettings({
   moment,
+  header,
+  recommendedTitles,
+  recommendedHeaders,
   title,
   clipStart,
   clipEnd,
@@ -61,6 +69,8 @@ export default function ClipSettings({
   hasCues,
   exporting,
   onTitleChange,
+  onHeaderChange,
+  onHeaderBlur,
   onTitleBlur,
   onLayoutChange,
   onFocusChange,
@@ -107,6 +117,66 @@ export default function ClipSettings({
             placeholder="Name this moment"
           />
           <p className="clip-why">{moment.summary}</p>
+          {recommendedTitles.length > 0 && (
+            <div className="suggest-block" role="group" aria-label="Recommended titles">
+              <span className="suggest-label">Recommended titles</span>
+              <div className="suggest-list">
+                {recommendedTitles.map((option) => {
+                  const active = title.trim().toUpperCase() === option.trim().toUpperCase();
+                  return (
+                    <button
+                      key={option}
+                      type="button"
+                      className={`suggest-chip${active ? ' is-active' : ''}`}
+                      aria-pressed={active}
+                      onClick={() => onTitleChange(option)}
+                    >
+                      {option}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="setting-block">
+          <label className="field-label" htmlFor="clip-header">
+            Clip header
+          </label>
+          <input
+            id="clip-header"
+            className="text-input"
+            type="text"
+            value={header}
+            maxLength={32}
+            spellCheck={false}
+            onChange={(event) => onHeaderChange(event.target.value)}
+            onBlur={onHeaderBlur}
+            placeholder="CLUTCH / HIGHLIGHT 01"
+          />
+          <p className="clip-why">Top text on the clip, next to the score.</p>
+          {recommendedHeaders.length > 0 && (
+            <div className="suggest-block" role="group" aria-label="Recommended headers">
+              <span className="suggest-label">Recommended headers</span>
+              <div className="suggest-list">
+                {recommendedHeaders.map((option) => {
+                  const active = header.trim().toUpperCase() === option.toUpperCase();
+                  return (
+                    <button
+                      key={option}
+                      type="button"
+                      className={`suggest-chip${active ? ' is-active' : ''}`}
+                      aria-pressed={active}
+                      onClick={() => onHeaderChange(option)}
+                    >
+                      {option}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="pulse-grid" aria-label="Why Clutch picked this moment">

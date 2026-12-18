@@ -84,6 +84,8 @@ interface BuildAssOptions {
   styleId: CaptionStyleId;
   rank: number;
   score: number;
+  /** Top header text. Defaults to "CLUTCH  /  HIGHLIGHT NN". */
+  header?: string;
 }
 
 /**
@@ -157,7 +159,10 @@ export function buildAss(options: BuildAssOptions): string {
 
   const safeRank = clampNumber(Math.round(Number.isFinite(rank) ? rank : 1), 1, 99);
   const safeScore = clampNumber(Math.round(Number.isFinite(score) ? score : 0), 0, 99);
-  const headerLabel = `CLUTCH  /  HIGHLIGHT ${String(safeRank).padStart(2, '0')}`;
+  const customHeader = options.header?.trim();
+  const headerLabel = customHeader
+    ? escapeAss(customHeader)
+    : `CLUTCH  /  HIGHLIGHT ${String(safeRank).padStart(2, '0')}`;
   const scoreLabel = `SCORE ${safeScore}`;
   const headerEvents = [
     `Dialogue: 0,${assTime(0)},${assTime(clipDuration)},Header,,0,0,0,,{\\an7\\pos(56,56)}${headerLabel}`,

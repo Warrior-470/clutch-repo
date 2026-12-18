@@ -26,6 +26,10 @@ export interface Moment {
   start: number;
   end: number;
   title: string;
+  /** Suggested titles for this clip, best first. */
+  recommendedTitles: string[];
+  /** Suggested top header labels for this clip, best first. */
+  recommendedHeaders: string[];
   summary: string;
   tags: string[];
   score: number;
@@ -120,6 +124,8 @@ export interface ExportRequest {
   /** Absolute stream times. The server clips them to the chosen range. */
   cues: Cue[];
   title: string;
+  /** Top header text on the clip. Defaults to "CLUTCH / HIGHLIGHT NN". */
+  header?: string;
   rank: number;
   score: number;
 }

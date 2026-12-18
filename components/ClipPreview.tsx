@@ -18,6 +18,7 @@ interface ClipPreviewProps {
   clipStart: number;
   clipEnd: number;
   captionStyle: CaptionStyleId;
+  header: string;
   layout: FrameLayout;
   focusX: number;
   captionsOn: boolean;
@@ -43,6 +44,7 @@ export default function ClipPreview({
   clipStart,
   clipEnd,
   captionStyle,
+  header,
   layout,
   focusX,
   captionsOn,
@@ -75,6 +77,9 @@ export default function ClipPreview({
   );
 
   const scrubStyle = { '--fill': `${progress}%` } as CSSProperties;
+  const headerParts = header.split(' / ');
+  const headerBrand = headerParts[0] || 'CLUTCH';
+  const headerLabel = headerParts.slice(1).join(' / ');
 
   return (
     <section className="stage-col" aria-label="Vertical clip preview">
@@ -147,9 +152,13 @@ export default function ClipPreview({
                   <div className="phone-top">
                     <span className="clip-brand">
                       <Scissors size={11} strokeWidth={3} aria-hidden="true" />
-                      <span>CLUTCH</span>
-                      <i>/</i>
-                      <span>HIGHLIGHT {String(rank).padStart(2, '0')}</span>
+                      <span>{headerBrand}</span>
+                      {headerLabel ? (
+                        <>
+                          <i>/</i>
+                          <span>{headerLabel}</span>
+                        </>
+                      ) : null}
                     </span>
                     <span className="clip-score">
                       <i aria-hidden="true" />

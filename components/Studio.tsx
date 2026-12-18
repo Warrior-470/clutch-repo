@@ -14,7 +14,7 @@ import { useClipPlayback } from '@/lib/client/useClipPlayback';
 import { useLiveCapture } from '@/lib/client/useLiveCapture';
 import { useStreamImport } from '@/lib/client/useStreamImport';
 import { demoMoments, demoSource } from '@/lib/demo';
-import { clampNumber, formatClipLength, formatTime } from '@/lib/captions';
+import { clampNumber, defaultClipHeader, formatClipLength, formatTime } from '@/lib/captions';
 import { LIVE_AUTO_HISTORY_LIMIT, LIVE_MAX_SESSIONS } from '@/lib/live';
 import {
   MAX_CLIP_SECONDS,
@@ -54,6 +54,7 @@ export default function Studio() {
   const [moments, setMoments] = useState<Moment[]>(demoMoments);
   const [selectedId, setSelectedId] = useState<string>(FIRST_MOMENT.id);
   const [titles, setTitles] = useState<Record<string, string>>({});
+  const [headers, setHeaders] = useState<Record<string, string>>({});
   const [trims, setTrims] = useState<Record<string, ClipRange>>({});
   const [styleId, setStyleId] = useState<CaptionStyleId>('punch');
   const [layout, setLayout] = useState<FrameLayout>('crop');
@@ -85,6 +86,7 @@ export default function Studio() {
   const clipStart = activeTrim ? activeTrim.start : selectedMoment.start;
   const clipEnd = activeTrim ? activeTrim.end : selectedMoment.end;
   const clipTitle = titles[selectedMoment.id] ?? selectedMoment.title;
+  const clipHeader = headers[selectedMoment.id] ?? defaultClipHeader(selectedIndex + 1);
   const hasCues = selectedMoment.cues.length > 0;
   const activeCaptions = captionsOn && hasCues;
 
@@ -176,6 +178,7 @@ export default function Studio() {
       setMoments(nextMoments);
       setSelectedId(top.id);
       setTitles({});
+      setHeaders({});
       setTrims({});
       setStyleId('punch');
       setLayout('crop');
@@ -339,6 +342,28 @@ export default function Studio() {
     [selectedMoment.id, markClipEdited],
   );
 
+  const handleHeaderChange = useCallback(
+    (value: string) => {
+      markClipEdited();
+      setHeaders((previous) => ({ ...previous, [selectedMoment.id]: value.slice(0, 32) }));
+    },
+    [selectedMoment.id, markClipEdited],
+  );
+
+  const handleHeaderBlur = useCallback(() => {
+    setHeaders((previous) => {
+      const raw = previous[selectedMoment.id];
+      if (raw === undefined) return previous;
+      const trimmed = raw.replace(/\s+/g, ' ').trim();
+      if (!trimmed) {
+        const next = { ...previous };
+        delete next[selectedMoment.id];
+        return next;
+      }
+      return raw === trimmed ? previous : { ...previous, [selectedMoment.id]: trimmed };
+    });
+  }, [selectedMoment.id]);
+
   const handleTitleBlur = useCallback(() => {
     setTitles((previous) => {
       const raw = previous[selectedMoment.id];
@@ -473,6 +498,7 @@ export default function Studio() {
       captionStyle: styleId,
       cues: selectedMoment.cues,
       title: clipTitle.trim() || selectedMoment.title,
+      header: clipHeader,
       rank: selectedIndex + 1,
       score: selectedMoment.score,
     };
@@ -684,6 +710,7 @@ export default function Studio() {
               clipStart={clipStart}
               clipEnd={clipEnd}
               captionStyle={styleId}
+              header={clipHeader}
               layout={layout}
               focusX={focusX}
               captionsOn={activeCaptions}
@@ -705,6 +732,9 @@ export default function Studio() {
 
             <ClipSettings
               moment={selectedMoment}
+              header={clipHeader}
+              recommendedTitles={selectedMoment.recommendedTitles ?? [selectedMoment.title]}
+              recommendedHeaders={selectedMoment.recommendedHeaders ?? []}
               title={clipTitle}
               clipStart={clipStart}
               clipEnd={clipEnd}
@@ -716,6 +746,8 @@ export default function Studio() {
               hasCues={hasCues}
               exporting={exportState.phase === 'working'}
               onTitleChange={handleTitleChange}
+              onHeaderChange={handleHeaderChange}
+              onHeaderBlur={handleHeaderBlur}
               onTitleBlur={handleTitleBlur}
               onLayoutChange={handleLayoutChange}
               onFocusChange={handleFocusChange}

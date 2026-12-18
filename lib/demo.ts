@@ -53,6 +53,8 @@ export const demoMoments: Moment[] = [
     start: 42.0,
     end: 57.2,
     title: "I CAN'T BELIEVE THAT JUST HAPPENED",
+    recommendedTitles: ["I CAN'T BELIEVE THAT JUST HAPPENED", 'NO ACTUAL WAY', 'LOOK AT THAT REACTION'],
+    recommendedHeaders: ['CLUTCH / LOUD REACTION', 'CLUTCH / REACTION PEAK'],
     summary:
       'The boss falls and the room erupts. A raw, unfiltered reaction with a perfect hook in the first two seconds.',
     tags: ['Loud reaction', 'Reaction peak'],
@@ -73,6 +75,8 @@ export const demoMoments: Moment[] = [
     start: 8.0,
     end: 22.0,
     title: 'THE COMEBACK STARTS HERE',
+    recommendedTitles: ['THE COMEBACK STARTS HERE', 'WATCH THE HEALER', 'WHAT A COMEBACK'],
+    recommendedHeaders: ['CLUTCH / COMEBACK', 'CLUTCH / ENERGY SPIKE'],
     summary:
       'A wiped squad, one resurrection, and a team fight flipped in six seconds. The comeback hook needs no setup.',
     tags: ['Comeback', 'Energy spike'],
@@ -93,6 +97,8 @@ export const demoMoments: Moment[] = [
     start: 27.0,
     end: 41.2,
     title: 'HE ACTUALLY HIT THE SHOT',
+    recommendedTitles: ['HE ACTUALLY HIT THE SHOT', 'FROM ACROSS THE MAP', 'LOOK AT THAT REACTION'],
+    recommendedHeaders: ['CLUTCH / CLUTCH PLAY', 'CLUTCH / BIG REACTION'],
     summary:
       'An impossible angle from across the map. The long pause before the disbelief makes the payoff land twice.',
     tags: ['Clutch play', 'Big reaction'],
@@ -112,6 +118,8 @@ export const demoMoments: Moment[] = [
     start: 56.0,
     end: 70.4,
     title: 'LAST SECOND, NO MERCY',
+    recommendedTitles: ['LAST SECOND, NO MERCY', 'WE TOOK THE CROWN', 'CLUTCH FINISH'],
+    recommendedHeaders: ['CLUTCH / CLUTCH FINISH', 'CLUTCH / HIGH ENERGY'],
     summary:
       'Overtime, shaky hands, and one last opening. A textbook last-second finish that pays off the whole session.',
     tags: ['Clutch finish', 'High energy'],
@@ -132,6 +140,8 @@ export const demoMoments: Moment[] = [
     start: 14.8,
     end: 29.0,
     title: "DON'T PANIC, WATCH THIS",
+    recommendedTitles: ["DON'T PANIC, WATCH THIS", 'WATCH THE HEALER', 'BIG BRAIN PLAY'],
+    recommendedHeaders: ['CLUTCH / TACTICAL', 'CLUTCH / FAST PACE'],
     summary:
       'Calm nerves under pressure. The mid-fight call that set up the comeback, with a fast three-word finish.',
     tags: ['Tactical', 'Fast pace'],
