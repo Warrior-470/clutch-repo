@@ -514,6 +514,7 @@ export default function Studio() {
     styleId,
     selectedMoment,
     clipTitle,
+    clipHeader,
     selectedIndex,
     runExport,
   ]);
