@@ -5,21 +5,27 @@
  * the auto clip in the page's own preview player. It also compares the build
  * id in the deployed page with the local source, so a stale preview fails.
  */
-import { chromium } from 'playwright';
-import { chromiumLaunchEnv, ensureHostedBrowser } from './setup-hosted-browser.mjs';
+import { ensureHostedBrowser, launchHeadlessChromium } from './setup-hosted-browser.mjs';
 
 function firstLine(error) {
   return String(error?.message || error).split('\n')[0];
 }
 
+function assertNoPageErrors(pageErrors, failedAssets) {
+  if (pageErrors.length === 0 && failedAssets.length === 0) return;
+  throw new Error(
+    `Deployed page reported errors: ${[...pageErrors, ...failedAssets].slice(0, 3).join(' | ')}`,
+  );
+}
+
 async function launchBrowser() {
   try {
-    return await chromium.launch({ headless: true, env: chromiumLaunchEnv() });
+    return await launchHeadlessChromium();
   } catch {
     // The browser or its Linux libraries are missing. Set them up and try again.
     await ensureHostedBrowser();
     try {
-      return await chromium.launch({ headless: true, env: chromiumLaunchEnv() });
+      return await launchHeadlessChromium();
     } catch (error) {
       throw new Error(`Chromium could not start after browser setup. ${firstLine(error)}`);
     }
@@ -38,17 +44,16 @@ async function startLiveInPage(page, { liveUrl, twitchChannel, windowSeconds }) 
     await openButton.click({ timeout: 10_000 });
     await urlInput.waitFor({ state: 'visible', timeout: 10_000 });
   }
-  if (twitchChannel) {
-    await page.locator('#live-url').fill(twitchChannel);
-  } else {
-    await page.locator('.live-source-tabs button', { hasText: 'Stream URL' }).click();
-    await page.locator('#live-url').fill(liveUrl);
-  }
+  const sourceTab = twitchChannel ? 'Twitch channel' : 'Stream URL';
+  await page.locator('.live-source-tabs button', { hasText: sourceTab }).click();
+  await urlInput.fill(twitchChannel || liveUrl);
   await page.locator('.live-modal .live-window button', { hasText: `${windowSeconds}s` }).first().click();
   const autoSwitch = page.locator('.live-modal [role="switch"]');
-  if ((await autoSwitch.getAttribute('aria-checked')) !== 'true') await autoSwitch.click();
   if ((await autoSwitch.getAttribute('aria-checked')) !== 'true') {
-    throw new Error('The auto-clip switch is off in the live dialog.');
+    await autoSwitch.click();
+    if ((await autoSwitch.getAttribute('aria-checked')) !== 'true') {
+      throw new Error('The auto-clip switch is off in the live dialog.');
+    }
   }
   await page.locator('.live-form button[type="submit"]').click();
 }
@@ -57,11 +62,7 @@ async function waitForAutoClip(page, timeoutMs, pageErrors, failedAssets) {
   let state = null;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (pageErrors.length > 0 || failedAssets.length > 0) {
-      throw new Error(
-        `Deployed page reported errors: ${[...pageErrors, ...failedAssets].slice(0, 3).join(' | ')}`,
-      );
-    }
+    assertNoPageErrors(pageErrors, failedAssets);
     state = await page.evaluate(() => {
       const bar = document.querySelector('.live-bar');
       return {
@@ -111,11 +112,6 @@ async function expectPreviewClip(page) {
       (item.currentSrc || item.src || '').startsWith('blob:'),
     );
     if (!video) return null;
-    const audioBytes =
-      typeof video.webkitAudioDecodedByteCount === 'number'
-        ? video.webkitAudioDecodedByteCount
-        : null;
-    const hasAudio = typeof video.mozHasAudio === 'boolean' ? video.mozHasAudio : null;
     const start = video.currentTime;
     video.muted = true;
     let played = false;
@@ -131,7 +127,7 @@ async function expectPreviewClip(page) {
       width: video.videoWidth,
       height: video.videoHeight,
       duration: Number(video.duration.toFixed(1)),
-      audioDecoded: audioBytes !== null ? audioBytes > 0 : hasAudio === true,
+      audioDecoded: video.webkitAudioDecodedByteCount > 0,
       played,
     };
   });
@@ -202,11 +198,7 @@ export async function checkHostedBrowserPage({
     await startLiveInPage(page, { liveUrl, twitchChannel, windowSeconds });
     await waitForAutoClip(page, timeoutMs, pageErrors, failedAssets);
     const clip = await expectPreviewClip(page);
-    if (pageErrors.length > 0 || failedAssets.length > 0) {
-      throw new Error(
-        `Deployed page reported errors: ${[...pageErrors, ...failedAssets].slice(0, 3).join(' | ')}`,
-      );
-    }
+    assertNoPageErrors(pageErrors, failedAssets);
     return `build ${buildId}, ${clip.width}x${clip.height}, ${clip.duration}s clip in the deployed page, audio and video play`;
   } finally {
     await browser.close().catch(() => {});

@@ -64,7 +64,7 @@ const CHROMIUM_PACKAGES = {
 
 const FONT_PACKAGES = ['fontconfig-config', 'libfontconfig1', 'libfreetype6', 'fonts-liberation'];
 
-export function chromiumLibsDir() {
+function chromiumLibsDir() {
   const cacheRoot = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache');
   return path.join(cacheRoot, 'clutch-chromium-libs');
 }
@@ -92,6 +92,11 @@ export function chromiumLaunchEnv() {
     env.FONTCONFIG_PATH = path.dirname(fontConfig);
   }
   return env;
+}
+
+/** Launches headless Chromium with the user-cached libraries. */
+export function launchHeadlessChromium() {
+  return chromium.launch({ headless: true, env: chromiumLaunchEnv() });
 }
 
 function firstLine(value) {
@@ -123,7 +128,7 @@ function runPlaywright(args, log) {
 
 async function tryLaunch() {
   try {
-    const browser = await chromium.launch({ headless: true, env: chromiumLaunchEnv() });
+    const browser = await launchHeadlessChromium();
     await browser.close();
     return { ok: true };
   } catch (error) {
