@@ -552,7 +552,7 @@ export default function Studio() {
   const exportTail = activeCaptions ? 'captions baked in, ready to post.' : 'ready to post.';
 
   return (
-    <div className="app">
+    <div className="app" data-clutch-build={process.env.NEXT_PUBLIC_CLUTCH_BUILD ?? 'dev'}>
       <div className="bg-glow bg-glow-one" aria-hidden="true" />
       <div className="bg-glow bg-glow-two" aria-hidden="true" />
 
