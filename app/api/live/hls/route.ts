@@ -1,6 +1,13 @@
 import { NextRequest } from 'next/server';
 import { isWorkersRuntime } from '@/lib/server/runtime';
 import { TWITCH_USER_AGENT } from '@/lib/server/twitch';
+import { isSameOriginRequest } from '@/lib/server/request';
+import {
+  createRelayPath,
+  isHostInRelayScope,
+  normalizeRelayScope,
+  verifyRelayLink,
+} from '@/lib/server/relay';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -49,41 +56,68 @@ function isAllowedStreamUrl(url: URL): boolean {
   );
 }
 
-function proxied(url: string): string {
-  return `/api/live/hls?url=${encodeURIComponent(url)}`;
+const URI_ATTRIBUTE = /\buri\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s,"']*))/gi;
+
+async function proxied(value: string, baseUrl: string, scope: string): Promise<string | null> {
+  if (!value) return null;
+  try {
+    const url = new URL(value, baseUrl);
+    if (!isAllowedStreamUrl(url) || !isHostInRelayScope(url.hostname, scope)) return null;
+    return await createRelayPath(url.toString(), scope);
+  } catch {
+    return null;
+  }
 }
 
-function rewritePlaylist(text: string, baseUrl: string): string {
-  const lines = text.split(/\r?\n/);
+async function rewritePlaylist(
+  text: string,
+  baseUrl: string,
+  scope: string,
+): Promise<string | null> {
   const out: string[] = [];
-  for (const line of lines) {
+  let entries = 0;
+  let kept = 0;
+  for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) {
       out.push(line);
       continue;
     }
     if (trimmed.startsWith('#')) {
-      out.push(
-        line.replace(/URI="([^"]+)"/g, (_match, uri: string) => {
-          try {
-            return `URI="${proxied(new URL(uri, baseUrl).toString())}"`;
-          } catch {
-            return _match;
-          }
-        }),
-      );
+      let cursor = 0;
+      let rebuilt = '';
+      let keep = true;
+      for (const match of line.matchAll(URI_ATTRIBUTE)) {
+        const index = match.index ?? 0;
+        const value = match[1] ?? match[2] ?? match[3] ?? '';
+        const path = await proxied(value, baseUrl, scope);
+        if (!path) {
+          keep = false;
+          break;
+        }
+        rebuilt += line.slice(cursor, index) + `URI="${path}"`;
+        cursor = index + match[0].length;
+      }
+      // Drop the whole tag if any of its URIs is not allowed or does not parse.
+      if (keep) out.push(rebuilt + line.slice(cursor));
     } else {
-      try {
-        out.push(proxied(new URL(trimmed, baseUrl).toString()));
-      } catch {
-        out.push(line);
+      entries += 1;
+      const path = await proxied(trimmed, baseUrl, scope);
+      if (path) {
+        kept += 1;
+        out.push(path);
       }
     }
   }
+  // Drop the playlist when every entry was rejected.
+  if (entries > 0 && kept === 0) return null;
   return out.join('\n');
 }
 
-async function fetchUpstream(start: URL): Promise<{ response: Response; url: URL } | Response> {
+async function fetchUpstream(
+  start: URL,
+  scope: string,
+): Promise<{ response: Response; url: URL } | Response> {
   let current = start;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const twitch = /(^|\.)(ttvnw\.net|twitch\.tv)$/i.test(current.hostname);
@@ -126,6 +160,9 @@ async function fetchUpstream(start: URL): Promise<{ response: Response; url: URL
           next.protocol === 'http:' || next.protocol === 'https:' ? 403 : 422,
         );
       }
+      if (!isHostInRelayScope(next.hostname, scope)) {
+        return jsonError('This stream address is not allowed.', 403);
+      }
       current = next;
       continue;
     }
@@ -166,12 +203,27 @@ async function readLimited(
   return out;
 }
 
-/** Fetches HLS playlists and media segments for the browser in the hosted preview. */
+/** Fetches HLS playlists and media segments for a started session in the hosted preview. */
 export async function GET(req: NextRequest) {
   if (!isWorkersRuntime()) {
     return jsonError('Live capture is handled by FFmpeg on this server.', 404);
   }
-  const raw = req.nextUrl.searchParams.get('url') || '';
+  if (!isSameOriginRequest(req)) {
+    return jsonError('This route is only available inside Clutch.', 403);
+  }
+  const params = req.nextUrl.searchParams;
+  const raw = params.get('url') || '';
+  const scopeRaw = params.get('scope') || '';
+  const expires = params.get('expires') || '';
+  const sig = params.get('sig') || '';
+  const verified = await verifyRelayLink({ url: raw, expires, scope: scopeRaw, sig });
+  if (!verified) {
+    return jsonError('This live stream link is missing, changed, or expired.', 403);
+  }
+  const scope = normalizeRelayScope(scopeRaw);
+  if (!scope) {
+    return jsonError('This live stream link is missing, changed, or expired.', 403);
+  }
   let target: URL;
   try {
     target = new URL(raw);
@@ -181,11 +233,11 @@ export async function GET(req: NextRequest) {
   if (target.protocol !== 'http:' && target.protocol !== 'https:') {
     return jsonError('Only http(s) HLS links are supported in the hosted preview.', 422);
   }
-  if (isPrivateHost(target.hostname)) {
+  if (isPrivateHost(target.hostname) || !isHostInRelayScope(target.hostname, scope)) {
     return jsonError('This stream address is not allowed.', 403);
   }
 
-  const fetched = await fetchUpstream(target);
+  const fetched = await fetchUpstream(target, scope);
   if (fetched instanceof Response) return fetched;
   const { response: upstream, url: finalUrl } = fetched;
   if (!upstream.ok) {
@@ -209,7 +261,11 @@ export async function GET(req: NextRequest) {
       if (!text.trimStart().startsWith('#EXTM3U')) {
         return jsonError('This link is not an HLS playlist.', 422);
       }
-      return new Response(rewritePlaylist(text, finalUrl.toString()), {
+      const rewritten = await rewritePlaylist(text, finalUrl.toString(), scope);
+      if (rewritten === null) {
+        return jsonError('This stream playlist has no allowed links.', 422);
+      }
+      return new Response(rewritten, {
         status: 200,
         headers: {
           'Content-Type': 'application/vnd.apple.mpegurl',
