@@ -5,7 +5,7 @@
   "description": "Clutch finds the best moments in a stream and cuts them into captioned vertical clips.",
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "node scripts/patch-workers-next.mjs && next build --webpack",
     "build:node": "next build --webpack",
     "start": "next start",
     "start:node": "next start -H 0.0.0.0 -p ${PORT:-3000}",

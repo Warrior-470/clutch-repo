@@ -22,3 +22,6 @@ npm-debug.log*
 
 # typescript
 *.tsbuildinfo
+/freebuff-sites-build/
+/.open-next/
+/.wrangler/
