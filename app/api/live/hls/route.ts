@@ -5,7 +5,6 @@ import { isSameOriginRequest } from '@/lib/server/request';
 import {
   createRelayPath,
   isHostInRelayScope,
-  normalizeRelayScope,
   verifyRelayLink,
 } from '@/lib/server/relay';
 
@@ -213,14 +212,12 @@ export async function GET(req: NextRequest) {
   }
   const params = req.nextUrl.searchParams;
   const raw = params.get('url') || '';
-  const scopeRaw = params.get('scope') || '';
-  const expires = params.get('expires') || '';
-  const sig = params.get('sig') || '';
-  const verified = await verifyRelayLink({ url: raw, expires, scope: scopeRaw, sig });
-  if (!verified) {
-    return jsonError('This live stream link is missing, changed, or expired.', 403);
-  }
-  const scope = normalizeRelayScope(scopeRaw);
+  const scope = await verifyRelayLink({
+    url: raw,
+    expires: params.get('expires') || '',
+    scope: params.get('scope') || '',
+    sig: params.get('sig') || '',
+  });
   if (!scope) {
     return jsonError('This live stream link is missing, changed, or expired.', 403);
   }

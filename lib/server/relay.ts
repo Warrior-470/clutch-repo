@@ -79,14 +79,7 @@ export function normalizeRelayScope(raw: string): string | null {
     .filter(Boolean);
   if (entries.length === 0 || entries.length > MAX_SCOPE_ENTRIES) return null;
   const unique = [...new Set(entries)];
-  if (
-    unique.some(
-      (entry) =>
-        !SCOPE_ENTRY_PATTERN.test(entry) || entry.startsWith('.') || entry.endsWith('.'),
-    )
-  ) {
-    return null;
-  }
+  if (unique.some((entry) => !SCOPE_ENTRY_PATTERN.test(entry))) return null;
   return unique.join(',');
 }
 
@@ -139,22 +132,26 @@ export interface RelayLinkParams {
   sig: string;
 }
 
-/** Checks the HMAC, expiry, and scope shape of a relay link. Host matching is separate. */
+/**
+ * Checks the HMAC, expiry, and scope shape of a relay link.
+ * Returns the normalized scope, or null when the link is not valid.
+ * Host matching is separate.
+ */
 export async function verifyRelayLink(
   params: RelayLinkParams,
   now = Date.now(),
-): Promise<boolean> {
+): Promise<string | null> {
   const expires = Number(params.expires);
   if (
     !Number.isInteger(expires) ||
     expires <= now ||
     expires > now + RELAY_TTL_MS + 60_000
   ) {
-    return false;
+    return null;
   }
   const scope = normalizeRelayScope(params.scope);
-  if (!scope || !/^[0-9a-f]{64}$/i.test(params.sig)) return false;
-  const expected = await signRelay(expires, params.scope, params.url);
-  if (!expected) return false;
-  return timingSafeEqualHex(expected, params.sig.toLowerCase());
+  if (!scope || !/^[0-9a-f]{64}$/i.test(params.sig)) return null;
+  const expected = await signRelay(expires, scope, params.url);
+  if (!expected) return null;
+  return timingSafeEqualHex(expected, params.sig.toLowerCase()) ? scope : null;
 }
