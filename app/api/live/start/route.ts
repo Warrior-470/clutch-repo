@@ -4,6 +4,13 @@ import { LiveError, startLiveSession, stopLiveSession } from '@/lib/server/live'
 import { checkLiveUrl, checkTwitchChannel, normalizeLiveWindow } from '@/lib/live';
 import { resolveTwitchPlayback, TwitchError } from '@/lib/server/twitch';
 import { isSameOriginRequest } from '@/lib/server/request';
+import {
+  createRelayPath,
+  isRelayConfigured,
+  relayScopeForUrl,
+  TWITCH_RELAY_SCOPE,
+} from '@/lib/server/relay';
+import { allowLiveGrantRequest } from '@/lib/server/relay-guard';
 import type { LiveSessionInfo } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -16,6 +23,9 @@ function jsonError(message: string, status: number): Response {
 
 /** Starts a browser-managed HLS session for the hosted Workers preview. */
 async function startHostedSession(body: Record<string, unknown>): Promise<Response> {
+  if (!isRelayConfigured()) {
+    return jsonError('Live capture is not configured on this server.', 503);
+  }
   const wantsTwitch =
     body.twitch !== undefined && body.twitch !== null && String(body.twitch).trim() !== '';
   const windowSeconds = normalizeLiveWindow(body.windowSeconds);
@@ -38,13 +48,17 @@ async function startHostedSession(body: Record<string, unknown>): Promise<Respon
     if (!parsed.ok) return jsonError(parsed.error, 422);
     try {
       const resolved = await resolveTwitchPlayback(parsed.channel);
+      const playbackUrl = await createRelayPath(resolved.url, TWITCH_RELAY_SCOPE);
+      if (!playbackUrl) {
+        return jsonError('Live capture is not configured on this server.', 503);
+      }
       return Response.json({
         ...base,
         title: `Twitch · ${resolved.displayName || parsed.channel}`,
         source: 'twitch',
         twitchChannel: parsed.channel,
         streamTitle: resolved.streamTitle,
-        playbackUrl: resolved.url,
+        playbackUrl,
         expiresAt: resolved.expiresAt,
       } satisfies LiveSessionInfo);
     } catch (error) {
@@ -62,11 +76,17 @@ async function startHostedSession(body: Record<string, unknown>): Promise<Respon
       422,
     );
   }
+  const scope = relayScopeForUrl(checked.url);
+  if (!scope) return jsonError('This stream address is not allowed.', 422);
+  const playbackUrl = await createRelayPath(checked.url, scope);
+  if (!playbackUrl) {
+    return jsonError('Live capture is not configured on this server.', 503);
+  }
   return Response.json({
     ...base,
     title: checked.title,
     source: 'url',
-    playbackUrl: checked.url,
+    playbackUrl,
   } satisfies LiveSessionInfo);
 }
 
@@ -84,6 +104,12 @@ export async function POST(req: NextRequest) {
   if (!body || typeof body !== 'object') return jsonError('Invalid live stream request.', 400);
 
   if (workers) {
+    if (!(await allowLiveGrantRequest(req))) {
+      return Response.json(
+        { error: 'Too many live stream requests. Wait a few minutes and try again.' },
+        { status: 429, headers: { 'Retry-After': '600' } },
+      );
+    }
     return startHostedSession(body as Record<string, unknown>);
   }
 

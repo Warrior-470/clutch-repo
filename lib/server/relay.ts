@@ -1,0 +1,160 @@
+const encoder = new TextEncoder();
+const PAYLOAD_VERSION = 'clutch-live-relay-v1';
+const MAX_SCOPE_ENTRIES = 5;
+const SCOPE_ENTRY_PATTERN =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+/** Signed relay links last at most this long. Playlist entries get a fresh link on each poll. */
+export const RELAY_TTL_MS = 12 * 60 * 60 * 1000;
+/** Twitch playlists and segments use several subdomains under these hosts. */
+export const TWITCH_RELAY_SCOPE = 'ttvnw.net,twitch.tv,jtvnw.net';
+
+function relaySecret(): string | null {
+  const custom = process.env.CLUTCH_RELAY_SECRET?.trim();
+  if (custom) return custom;
+  const fallback = process.env.DEEPGRAM_API_KEY?.trim();
+  return fallback || null;
+}
+
+export function isRelayConfigured(): boolean {
+  return relaySecret() !== null;
+}
+
+let cachedKey: { secret: string; key: Promise<CryptoKey> } | null = null;
+
+function getRelayKey(): Promise<CryptoKey> | null {
+  const secret = relaySecret();
+  if (!secret) return null;
+  if (!cachedKey || cachedKey.secret !== secret) {
+    const key = crypto.subtle.importKey(
+      'raw',
+      encoder.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    );
+    cachedKey = { secret, key };
+  }
+  return cachedKey.key;
+}
+
+function toHex(bytes: ArrayBuffer): string {
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function signRelay(
+  expires: number,
+  scope: string,
+  targetUrl: string,
+): Promise<string | null> {
+  const keyPromise = getRelayKey();
+  if (!keyPromise) return null;
+  try {
+    const key = await keyPromise;
+    const payload = encoder.encode(
+      `${PAYLOAD_VERSION}\n${expires}\n${scope}\n${targetUrl}`,
+    );
+    const signature = await crypto.subtle.sign('HMAC', key, payload);
+    return toHex(signature);
+  } catch {
+    return null;
+  }
+}
+
+function timingSafeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+/** Normalizes a comma-separated host scope. Each entry allows itself and its subdomains. */
+export function normalizeRelayScope(raw: string): string | null {
+  if (typeof raw !== 'string' || raw.length > 600) return null;
+  const entries = raw
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+  if (entries.length === 0 || entries.length > MAX_SCOPE_ENTRIES) return null;
+  const unique = [...new Set(entries)];
+  if (
+    unique.some(
+      (entry) =>
+        !SCOPE_ENTRY_PATTERN.test(entry) || entry.startsWith('.') || entry.endsWith('.'),
+    )
+  ) {
+    return null;
+  }
+  return unique.join(',');
+}
+
+export function relayScopeForUrl(rawUrl: string): string | null {
+  try {
+    return normalizeRelayScope(new URL(rawUrl).hostname.toLowerCase().replace(/\.$/, ''));
+  } catch {
+    return null;
+  }
+}
+
+export function isHostInRelayScope(hostname: string, rawScope: string): boolean {
+  const scope = normalizeRelayScope(rawScope);
+  if (!scope) return false;
+  const host = hostname.toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '');
+  return scope
+    .split(',')
+    .some((entry) => host === entry || host.endsWith(`.${entry}`));
+}
+
+/** Creates a signed proxy path for one exact stream URL inside the given host scope. */
+export async function createRelayPath(
+  targetUrl: string,
+  rawScope: string,
+  ttlMs = RELAY_TTL_MS,
+): Promise<string | null> {
+  const scope = normalizeRelayScope(rawScope);
+  if (!scope) return null;
+  let target: URL;
+  try {
+    target = new URL(targetUrl);
+  } catch {
+    return null;
+  }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') return null;
+  const normalizedUrl = target.toString();
+  if (!isHostInRelayScope(target.hostname, scope)) return null;
+  const safeTtl =
+    Number.isFinite(ttlMs) && ttlMs > 0 ? Math.min(ttlMs, RELAY_TTL_MS) : RELAY_TTL_MS;
+  const expires = Date.now() + safeTtl;
+  const sig = await signRelay(expires, scope, normalizedUrl);
+  if (!sig) return null;
+  return `/api/live/hls?url=${encodeURIComponent(normalizedUrl)}&expires=${expires}&scope=${encodeURIComponent(scope)}&sig=${sig}`;
+}
+
+export interface RelayLinkParams {
+  url: string;
+  expires: string;
+  scope: string;
+  sig: string;
+}
+
+/** Checks the HMAC, expiry, and scope shape of a relay link. Host matching is separate. */
+export async function verifyRelayLink(
+  params: RelayLinkParams,
+  now = Date.now(),
+): Promise<boolean> {
+  const expires = Number(params.expires);
+  if (
+    !Number.isInteger(expires) ||
+    expires <= now ||
+    expires > now + RELAY_TTL_MS + 60_000
+  ) {
+    return false;
+  }
+  const scope = normalizeRelayScope(params.scope);
+  if (!scope || !/^[0-9a-f]{64}$/i.test(params.sig)) return false;
+  const expected = await signRelay(expires, params.scope, params.url);
+  if (!expected) return false;
+  return timingSafeEqualHex(expected, params.sig.toLowerCase());
+}

@@ -134,6 +134,23 @@ function parseMediaPlaylist(text: string): { entries: PlaylistEntry[]; ended: bo
 }
 
 /**
+ * Relay links get a new signature on every playlist poll, so segment identity
+ * comes from the upstream path. The same media segment keeps the same key.
+ */
+function stableSegmentKey(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl, 'http://clutch.local');
+    if (parsed.pathname === '/api/live/hls' && parsed.searchParams.has('url')) {
+      const upstream = new URL(parsed.searchParams.get('url') ?? '');
+      return `relay:${upstream.origin}${upstream.pathname}`;
+    }
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return rawUrl.split(/[?#]/)[0] ?? rawUrl;
+  }
+}
+
+/**
  * A live session that runs in the browser for the hosted preview. It reads
  * HLS playlists and segments through the Worker proxy, keeps a rolling buffer,
  * remuxes clips with mux.js, and analyzes them with browser audio APIs.

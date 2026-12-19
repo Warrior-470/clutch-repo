@@ -98,7 +98,7 @@ export interface LiveSessionInfo {
   windowSeconds?: number;
   /** Clips cut by auto-clip during this session, oldest first. */
   autoClips?: LiveClipInfo[];
-  /** HLS URL for browser-managed live capture in the hosted preview. */
+  /** Signed relay path for browser-managed live capture in the hosted preview. */
   playbackUrl?: string;
   /** Time in ms when a Twitch playback URL expires. */
   expiresAt?: number;
