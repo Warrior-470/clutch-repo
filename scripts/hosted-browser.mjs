@@ -107,30 +107,42 @@ async function expectPreviewClip(page) {
   } catch {
     throw new Error('The auto clip preview video did not load in the deployed page.');
   }
-  const clip = await page.evaluate(async () => {
+  const startTime = await page.evaluate(() => {
+    const video = [...document.querySelectorAll('video')].find((item) =>
+      (item.currentSrc || item.src || '').startsWith('blob:'),
+    );
+    return video ? video.currentTime : 0;
+  });
+  await page.locator('.phone-play').click({ timeout: 10_000 });
+  let played = true;
+  try {
+    await page.waitForFunction(
+      (start) => {
+        const video = [...document.querySelectorAll('video')].find((item) =>
+          (item.currentSrc || item.src || '').startsWith('blob:'),
+        );
+        return Boolean(video && video.currentTime > start + 0.05);
+      },
+      startTime,
+      { timeout: 5000 },
+    );
+  } catch {
+    played = false;
+  }
+  const clip = await page.evaluate((didPlay) => {
     const video = [...document.querySelectorAll('video')].find((item) =>
       (item.currentSrc || item.src || '').startsWith('blob:'),
     );
     if (!video) return null;
-    const start = video.currentTime;
-    video.muted = true;
-    let played = false;
-    try {
-      await video.play();
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      played = video.currentTime > start + 0.05;
-    } catch {
-      played = false;
-    }
     video.pause();
     return {
       width: video.videoWidth,
       height: video.videoHeight,
       duration: Number(video.duration.toFixed(1)),
       audioDecoded: video.webkitAudioDecodedByteCount > 0,
-      played,
+      played: didPlay,
     };
-  });
+  }, played);
   if (!clip) throw new Error('The auto clip preview video did not load in the deployed page.');
   if (!clip.audioDecoded) throw new Error('The auto clip preview has no decoded audio in the browser.');
   if (!clip.played) throw new Error('The auto clip preview did not play in the browser.');
