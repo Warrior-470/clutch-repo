@@ -94,6 +94,12 @@ export interface LiveSessionInfo {
   autoClip?: boolean;
   /** True while Clutch is cutting an auto clip. */
   autoCutting?: boolean;
+  /** True when hosted browser capture paused because the page was hidden. */
+  paused?: boolean;
+  /** True when hosted capture stopped after a clip was saved. Resume live to continue. */
+  idle?: boolean;
+  /** True when a manual hosted session waits for Capture and fetches fresh media on demand. */
+  onDemand?: boolean;
   /** Seconds of recent stream each capture keeps. */
   windowSeconds?: number;
   /** Clips cut by auto-clip during this session, oldest first. */

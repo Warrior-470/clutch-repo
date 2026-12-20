@@ -5,13 +5,17 @@ import type {
   LiveSessionInfo,
   UploadResponse,
 } from '@/lib/types';
+import { getUploadExtension, mimeForExtension } from '@/lib/upload';
 
 const UPLOAD_TIMEOUT_MS = 20 * 60_000;
 
 export type AppRuntime = 'node' | 'workers';
 
+// The Workers build always runs on Workers, so it needs no health request to know.
+const BUILT_RUNTIME: AppRuntime | null =
+  process.env.NEXT_PUBLIC_CLUTCH_RUNTIME === 'workers' ? 'workers' : null;
 let runtimePromise: Promise<AppRuntime> | null = null;
-let knownRuntime: AppRuntime | null = null;
+let knownRuntime: AppRuntime | null = BUILT_RUNTIME;
 
 async function fetchRuntimeMode(): Promise<AppRuntime> {
   const response = await fetch('/api/health', { cache: 'no-store' });
@@ -22,6 +26,7 @@ async function fetchRuntimeMode(): Promise<AppRuntime> {
 
 /** Tells whether the page talks to a Node server or the hosted Workers preview. */
 export function getRuntimeMode(): Promise<AppRuntime> {
+  if (BUILT_RUNTIME) return Promise.resolve(BUILT_RUNTIME);
   if (!runtimePromise) {
     runtimePromise = fetchRuntimeMode()
       .catch(() => fetchRuntimeMode())
@@ -61,9 +66,10 @@ async function responseError(response: Response, fallback: string): Promise<stri
 }
 
 export function uploadStream(
-  file: File,
+  file: Blob,
   options: {
     uploadId: string;
+    fileName?: string;
     signal: AbortSignal;
     onProgress: (progress: number) => void;
   },
@@ -84,9 +90,10 @@ export function uploadStream(
       next();
     };
 
+    const fileName = options.fileName || (file instanceof File ? file.name : 'stream.mp4');
     xhr.open('POST', '/api/upload');
     xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
-    xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+    xhr.setRequestHeader('X-Filename', encodeURIComponent(fileName));
     xhr.setRequestHeader('X-Upload-Id', options.uploadId);
     xhr.timeout = UPLOAD_TIMEOUT_MS;
     xhr.upload.onprogress = (event) => {
@@ -139,18 +146,45 @@ export async function analyzeUpload(uploadId: string, signal: AbortSignal): Prom
   return data;
 }
 
+/** Re-uploads a saved browser copy under the same upload id after the server copy is gone. */
+async function restoreServerUpload(uploadId: string): Promise<boolean> {
+  const { getSavedUpload } = await import('@/lib/client/upload-store');
+  const record = await getSavedUpload(uploadId);
+  if (!record) return false;
+  const ext = getUploadExtension('', record.blob.type) || 'mp4';
+  const fileName = `${record.title || 'stream'}.${ext}`;
+  const file = new File([record.blob], fileName, {
+    type: record.blob.type || mimeForExtension(ext),
+  });
+  await uploadStream(file, {
+    uploadId,
+    fileName,
+    signal: new AbortController().signal,
+    onProgress: () => {},
+  });
+  return true;
+}
+
+function fetchExport(request: ExportRequest): Promise<Response> {
+  return fetch('/api/export', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+    signal: AbortSignal.timeout(310_000),
+  });
+}
+
 export async function renderClip(request: ExportRequest): Promise<{ blob: Blob; fileName: string }> {
   const mode = await getRuntimeMode();
   if (mode === 'workers') {
     const { renderClipInBrowser } = await import('@/lib/client/browser-media');
     return renderClipInBrowser(request);
   }
-  const response = await fetch('/api/export', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(request),
-    signal: AbortSignal.timeout(310_000),
-  });
+  let response = await fetchExport(request);
+  if (response.status === 404 && request.sourceKind === 'upload' && request.uploadId) {
+    const restored = await restoreServerUpload(request.uploadId);
+    if (restored) response = await fetchExport(request);
+  }
   if (!response.ok) {
     throw new Error(await responseError(response, 'The clip could not be rendered. Try again.'));
   }

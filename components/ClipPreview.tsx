@@ -113,7 +113,7 @@ export default function ClipPreview({
                 </div>
               ) : (
                 <>
-                  {layout === 'blur' && (
+                  {layout === 'blur' && source.videoUrl && (
                     <video
                       key={`bg-${source.videoUrl}`}
                       ref={bgVideoRef}
@@ -133,7 +133,7 @@ export default function ClipPreview({
                     key={`fg-${source.videoUrl}`}
                     ref={videoRef}
                     className={`phone-video phone-video-fg${layout === 'blur' ? ' is-contained' : ''}`}
-                    src={source.videoUrl}
+                    src={source.videoUrl || undefined}
                     playsInline
                     preload="auto"
                     poster={isDemo ? DEMO_POSTER : undefined}

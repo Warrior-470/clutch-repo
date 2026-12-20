@@ -13,6 +13,8 @@ export const LIVE_AUTO_COOLDOWN_SECONDS = 15;
 export const LIVE_AUTO_SPIKE_DB = 6;
 export const LIVE_AUTO_MAX_CLIPS = 12;
 export const LIVE_AUTO_HISTORY_LIMIT = 6;
+export const LOCAL_RELAY_PROBE_PARAM = 'probe';
+export const LOCAL_RELAY_PROBE_MESSAGE = 'clutch-local-relay-ready';
 
 const LIVE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:', 'rtmp:', 'rtmps:']);

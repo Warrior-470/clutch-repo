@@ -6,6 +6,8 @@ import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { probeMedia, UPLOADS_DIR } from '@/lib/server/media';
+import { isWorkersRuntime } from '@/lib/server/runtime';
+import { isSameOriginRequest } from '@/lib/server/request';
 import {
   clearUploadCancelled,
   deleteUpload,
@@ -21,6 +23,7 @@ import {
   MAX_UPLOAD_BYTES,
   MAX_UPLOAD_MB,
   mimeForExtension,
+  titleFromFileName,
   UPLOAD_FORMAT_ERROR,
 } from '@/lib/upload';
 
@@ -40,6 +43,12 @@ async function discardUploadFiles(id: string): Promise<void> {
 }
 
 export async function POST(req: NextRequest) {
+  if (isWorkersRuntime()) {
+    return jsonError(
+      'Stream import is unavailable in this hosted preview because it needs native FFmpeg. Run Clutch locally to import streams.',
+      501,
+    );
+  }
   let rawName = 'stream.mp4';
   try {
     rawName = decodeURIComponent(req.headers.get('x-filename') || 'stream.mp4');
@@ -114,13 +123,7 @@ export async function POST(req: NextRequest) {
       return jsonError('That stream is longer than 60 minutes. Split it and import each part.', 422);
     }
 
-    const title =
-      base
-        .replace(/\.[^.]+$/, '')
-        .replace(/[_-]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 64) || 'Untitled stream';
+    const title = titleFromFileName(base);
 
     if (await cancelled()) {
       await discardUploadFiles(id);
@@ -145,6 +148,12 @@ export async function POST(req: NextRequest) {
 }
 
 export async function GET(req: NextRequest) {
+  if (isWorkersRuntime()) {
+    return jsonError(
+      'Stored video playback is unavailable in this hosted preview because it needs local files. Run Clutch locally to preview captured clips.',
+      501,
+    );
+  }
   const id = req.nextUrl.searchParams.get('id');
   if (!isUploadId(id)) return jsonError('Invalid upload id.', 400);
   const videoPath = await readUpload(id);
@@ -215,6 +224,12 @@ export async function GET(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  if (isWorkersRuntime()) {
+    return jsonError('Stored uploads are unavailable in this hosted preview.', 501);
+  }
+  if (!isSameOriginRequest(req)) {
+    return jsonError('This action is only available inside Clutch.', 403);
+  }
   const id = req.nextUrl.searchParams.get('id');
   if (!isUploadId(id)) return jsonError('Invalid upload id.', 400);
   // If the upload is still in flight, leave a marker so it cleans up after itself.

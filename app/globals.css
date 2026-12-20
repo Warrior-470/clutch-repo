@@ -344,6 +344,17 @@ p {
   background: rgba(255, 255, 255, 0.09);
 }
 
+.btn-danger {
+  border-color: rgba(255, 106, 69, 0.5);
+  background: var(--coral);
+  color: #1b0b06;
+  box-shadow: 0 12px 28px -14px rgba(255, 106, 69, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: #ff8363;
+}
+
 .icon-btn {
   display: grid;
   place-items: center;
@@ -2571,6 +2582,23 @@ p {
   border-color: var(--line);
 }
 
+.live-bar.is-paused {
+  border-color: rgba(255, 200, 87, 0.32);
+}
+
+.live-bar.is-paused .live-state {
+  color: #ffd166;
+}
+
+.live-bar.is-paused .live-state i {
+  background: #ffd166;
+  animation: none;
+}
+
+.live-bar.is-paused .live-bar-copy svg {
+  color: #ffd166;
+}
+
 .live-bar.is-error {
   border-color: rgba(255, 106, 69, 0.26);
 }
@@ -2803,6 +2831,73 @@ p {
   font-weight: 800;
 }
 
+.saved-clips {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 16px;
+  padding: 12px 16px 13px;
+  border-radius: 18px;
+}
+
+.saved-clips-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+
+.saved-clips-copy {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.saved-clips .live-auto-clip-list {
+  gap: 6px;
+  align-items: center;
+}
+
+.saved-clip-item {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.saved-clip-item .auto-clip-chip {
+  border-right: 0;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.saved-clip-delete {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 0 99px 99px 0;
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--muted);
+  transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
+}
+
+.saved-clip-delete:hover {
+  border-color: rgba(255, 106, 69, 0.4);
+  background: rgba(255, 106, 69, 0.1);
+  color: #ffb09c;
+}
+
+.saved-clip-item.is-active .saved-clip-delete {
+  border-color: rgba(215, 255, 63, 0.35);
+  background: rgba(215, 255, 63, 0.1);
+}
+
+.saved-clip-delete:focus-visible {
+  outline: 2px solid var(--lime);
+  outline-offset: 2px;
+}
+
 .twitch-watch {
   display: flex;
   align-items: stretch;
@@ -2818,7 +2913,9 @@ p {
 
 .twitch-watch-frame {
   flex: 0 0 min(46%, 430px);
-  min-height: 220px;
+  /* 300px iframe plus the 1px border on each side. */
+  height: 302px;
+  min-width: 0;
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: 13px;
@@ -2829,7 +2926,6 @@ p {
   display: block;
   width: 100%;
   height: 100%;
-  min-height: 220px;
   border: 0;
 }
 
@@ -2837,7 +2933,6 @@ p {
   display: grid;
   place-items: center;
   height: 100%;
-  min-height: 220px;
   color: var(--muted-2);
   font-size: 12px;
   font-weight: 600;
@@ -3009,6 +3104,12 @@ p {
   flex: none;
   margin-top: 2px;
   color: #ff8b6e;
+}
+
+.live-fallback {
+  display: flex;
+  justify-content: flex-start;
+  margin-top: -6px;
 }
 
 .live-progress {
@@ -3428,6 +3529,31 @@ p {
         rgba(255, 255, 255, 0.13) var(--fill, 50%) 100%
       )
       center / 100% 4px no-repeat;
+  }
+}
+
+/* Stack overlapping clips into lanes on narrow and touch screens so each clip
+   keeps its own touch target. */
+@media (pointer: coarse), (max-width: 820px) {
+  .timeline-chart {
+    height: max(112px, calc(var(--lanes, 1) * 56px + 10px));
+  }
+
+  .timeline-chart.has-lanes {
+    margin-top: 12px;
+  }
+
+  .timeline-chart.has-lanes .highlight {
+    top: calc(var(--lane, 0) * (100% / var(--lanes, 1)));
+    bottom: auto;
+    height: calc(100% / var(--lanes, 1) - 8px);
+  }
+
+  .timeline-chart.has-lanes .highlight-flag {
+    top: 4px;
+    left: 4px;
+    border-radius: 6px;
+    transform: none;
   }
 }
 

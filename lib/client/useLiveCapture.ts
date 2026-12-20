@@ -23,7 +23,24 @@ import {
   type AppRuntime,
   type StartLiveInput,
 } from '@/lib/client/api';
-import { HostedLiveSession } from '@/lib/client/hosted-live';
+import { HostedLiveSession, type HostedClipResult } from '@/lib/client/hosted-live';
+import {
+  findLocalRelayBase,
+  LocalRelayUnavailableError,
+  startLocalRelaySession,
+} from '@/lib/client/local-relay';
+import {
+  deleteSavedHostedClip,
+  getActiveHostedClipId,
+  getSavedHostedClip,
+  listSavedHostedClipSummaries,
+  saveHostedClip,
+  setActiveHostedClipId,
+  type SavedHostedClipSummary,
+  type StoredHostedClip,
+} from '@/lib/client/hosted-clip-store';
+import { clipEditsKeyForUpload, deleteClipEdits } from '@/lib/client/clip-edits';
+import { getActiveUploadId, setActiveUploadId } from '@/lib/client/upload-store';
 
 export interface StartLiveRequest {
   kind: 'twitch' | 'url';
@@ -55,7 +72,11 @@ function momentCountLabel(count: number): string {
 }
 
 function isActiveSession(session: LiveSessionInfo): boolean {
-  return session.status === 'connecting' || session.status === 'live';
+  return (
+    (session.status === 'connecting' || session.status === 'live') &&
+    !session.paused &&
+    !session.idle
+  );
 }
 
 function replaceSession(sessions: LiveSessionInfo[], info: LiveSessionInfo): LiveSessionInfo[] {
@@ -89,6 +110,7 @@ export function useLiveCapture({
   onToast,
 }: UseLiveCaptureOptions) {
   const [sessions, setSessions] = useState<LiveSessionInfo[]>([]);
+  const [savedClips, setSavedClips] = useState<SavedHostedClipSummary[]>([]);
   const [runtime, setRuntime] = useState<AppRuntime | null>(null);
   const runtimeRef = useRef<AppRuntime | null>(null);
   const hostedEnginesRef = useRef<Map<string, HostedLiveSession>>(new Map());
@@ -113,6 +135,8 @@ export function useLiveCapture({
   const seenAutoIdsRef = useRef<Set<string>>(new Set());
   const autoQueueRef = useRef<Array<{ sessionId: string; clip: LiveClipInfo }>>([]);
   const autoProcessingRef = useRef(false);
+  const savedQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const onCapturedRef = useRef(onCaptured);
   const onAutoCapturedRef = useRef(onAutoCaptured);
   const onAutoClipRemovedRef = useRef(onAutoClipRemoved);
   const onToastRef = useRef(onToast);
@@ -139,10 +163,11 @@ export function useLiveCapture({
   }, []);
 
   useEffect(() => {
+    onCapturedRef.current = onCaptured;
     onAutoCapturedRef.current = onAutoCaptured;
     onAutoClipRemovedRef.current = onAutoClipRemoved;
     onToastRef.current = onToast;
-  }, [onAutoCaptured, onAutoClipRemoved, onToast]);
+  }, [onCaptured, onAutoCaptured, onAutoClipRemoved, onToast]);
 
   useEffect(() => {
     let cancelled = false;
@@ -157,6 +182,79 @@ export function useLiveCapture({
       cancelled = true;
     };
   }, []);
+
+  // Keep the screen on while hosted browser capture is active. Browsers may
+  // release the lock when the page hides, so request it again when visible.
+  const activeHostedNeedsWake = Boolean(
+    runtime === 'workers' &&
+      sessions.some((session) => isActiveSession(session) && !session.paused && !session.idle),
+  );
+  useEffect(() => {
+    if (!activeHostedNeedsWake || typeof navigator === 'undefined' || !('wakeLock' in navigator)) {
+      return;
+    }
+    let cancelled = false;
+    let sentinel: WakeLockSentinel | null = null;
+    const release = () => {
+      const current = sentinel;
+      sentinel = null;
+      if (current && !current.released) void current.release().catch(() => {});
+    };
+    const acquire = async () => {
+      if (
+        cancelled ||
+        sentinel ||
+        typeof document === 'undefined' ||
+        document.visibilityState !== 'visible'
+      ) {
+        return;
+      }
+      try {
+        const next = await navigator.wakeLock.request('screen');
+        if (cancelled || document.visibilityState !== 'visible') {
+          void next.release().catch(() => {});
+          return;
+        }
+        sentinel = next;
+        next.addEventListener('release', () => {
+          if (sentinel === next) sentinel = null;
+        });
+      } catch {
+        // Wake lock is optional; capture still pauses cleanly when the page hides.
+      }
+    };
+    void acquire();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void acquire();
+      else release();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      release();
+    };
+  }, [activeHostedNeedsWake]);
+
+  useEffect(() => {
+    if (runtime !== 'workers' || typeof document === 'undefined') return;
+    const pauseAll = () => {
+      for (const engine of hostedEnginesRef.current.values()) {
+        engine.pauseForVisibility();
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') pauseAll();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', pauseAll);
+    document.addEventListener('freeze', pauseAll);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', pauseAll);
+      document.removeEventListener('freeze', pauseAll);
+    };
+  }, [runtime]);
 
   useEffect(() => {
     return () => {
@@ -179,6 +277,132 @@ export function useLiveCapture({
     [],
   );
 
+  const persistHostedClip = useCallback(
+    async (result: HostedClipResult, sessionId: string, sessionTitle: string, manual: boolean) => {
+      const record: StoredHostedClip = {
+        uploadId: result.uploadId,
+        title: result.title,
+        duration: result.duration,
+        blob: result.blob,
+        analysis: result.analysis,
+        sessionId,
+        sessionTitle,
+        manual,
+        createdAt: result.createdAt,
+      };
+      let saved = true;
+      const task = savedQueueRef.current.then(async () => {
+        try {
+          const summaries = await saveHostedClip(record, activeUploadIdRef.current);
+          if (mountedRef.current) setSavedClips(summaries);
+        } catch (error) {
+          saved = false;
+          console.error(
+            '[hosted-live] save clip failed:',
+            error instanceof Error ? error.message.slice(0, 200) : 'unknown error',
+          );
+        }
+      });
+      savedQueueRef.current = task;
+      await task;
+      return saved;
+    },
+    [],
+  );
+
+  const openStoredHostedClip = useCallback(
+    async (record: StoredHostedClip): Promise<boolean> => {
+      if (activeUploadIdRef.current === record.uploadId) return false;
+      const existing = hostedClipsRef.current.get(record.uploadId);
+      const videoUrl = existing?.url ?? URL.createObjectURL(record.blob);
+      if (!existing) {
+        registerHostedClip({ uploadId: record.uploadId, videoUrl }, record.sessionId, true);
+      }
+      const source = clipSourceFromAnalysis(
+        { title: record.title, uploadId: record.uploadId, videoUrl },
+        record.analysis,
+      );
+      onCapturedRef.current(source, record.analysis.moments, record.sessionId);
+      return true;
+    },
+    [registerHostedClip],
+  );
+
+  const openSavedClip = useCallback(
+    async (uploadId: string): Promise<void> => {
+      if (!uploadId || activeUploadIdRef.current === uploadId) return;
+      try {
+        const record = await getSavedHostedClip(uploadId);
+        if (!mountedRef.current) return;
+        if (!record) {
+          setSavedClips((previous) => previous.filter((clip) => clip.uploadId !== uploadId));
+          onToastRef.current('That saved clip is no longer in this browser.');
+          return;
+        }
+        await openStoredHostedClip(record);
+      } catch {
+        if (mountedRef.current) onToastRef.current('Could not open the saved clip. Try again.');
+      }
+    },
+    [openStoredHostedClip],
+  );
+
+  // The hosted preview has no server-side live sessions, so restore saved clips
+  // from this browser after a reload or tab crash.
+  useEffect(() => {
+    if (runtime !== 'workers') return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const summaries = await listSavedHostedClipSummaries();
+        if (cancelled || !mountedRef.current) return;
+        setSavedClips(summaries);
+        if (summaries.length === 0) {
+          setActiveHostedClipId(null);
+          return;
+        }
+        // A saved upload takes priority on reload. The upload hook opens it.
+        if (getActiveUploadId()) return;
+        const activeId = getActiveHostedClipId();
+        const target = activeId
+          ? summaries.find((clip) => clip.uploadId === activeId) ?? summaries[0]
+          : null;
+        if (!target) return;
+        if (
+          currentUploadIdRef.current ||
+          sessionsRef.current.length > 0 ||
+          startControllerRef.current ||
+          capturingIdsRef.current.size > 0
+        ) {
+          return;
+        }
+        const record = await getSavedHostedClip(target.uploadId);
+        if (cancelled || !mountedRef.current || !record) return;
+        if (
+          currentUploadIdRef.current ||
+          sessionsRef.current.length > 0 ||
+          startControllerRef.current ||
+          capturingIdsRef.current.size > 0
+        ) {
+          return;
+        }
+        const opened = await openStoredHostedClip(record);
+        if (opened && !cancelled && mountedRef.current) {
+          onToastRef.current(
+            summaries.length === 1
+              ? 'Restored your saved live clip.'
+              : `Restored ${summaries.length} saved live clips.`,
+          );
+        }
+      } catch {
+        // The page still works when browser storage is unavailable.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [runtime, openStoredHostedClip]);
+
   const retireHostedClip = useCallback((uploadId: string) => {
     const entry = hostedClipsRef.current.get(uploadId);
     if (!entry) return;
@@ -187,6 +411,31 @@ export function useLiveCapture({
     hostedClipsRef.current.delete(uploadId);
     URL.revokeObjectURL(entry.url);
   }, []);
+
+  const deleteSavedClip = useCallback(
+    async (uploadId: string): Promise<boolean> => {
+      if (!uploadId) return false;
+      try {
+        const summaries = await deleteSavedHostedClip(uploadId);
+        deleteClipEdits(clipEditsKeyForUpload(uploadId));
+        retireHostedClip(uploadId);
+        onAutoClipRemovedRef.current?.(uploadId);
+        if (mountedRef.current) setSavedClips(summaries);
+        if (activeUploadIdRef.current === uploadId) setActiveHostedClipId(null);
+        return true;
+      } catch (error) {
+        console.error(
+          '[hosted-live] delete clip failed:',
+          error instanceof Error ? error.message.slice(0, 200) : 'unknown error',
+        );
+        if (mountedRef.current) {
+          onToastRef.current('Could not delete the saved clip. Try again.');
+        }
+        return false;
+      }
+    },
+    [retireHostedClip],
+  );
 
   const retireSessionHostedClips = useCallback((sessionId: string) => {
     for (const [uploadId, entry] of [...hostedClipsRef.current]) {
@@ -203,6 +452,13 @@ export function useLiveCapture({
     currentUploadIdRef.current = currentUploadId;
     const previous = activeUploadIdRef.current;
     activeUploadIdRef.current = currentUploadId;
+    const previousWasHosted = Boolean(previous && hostedClipsRef.current.has(previous));
+    if (currentUploadId && hostedClipsRef.current.has(currentUploadId)) {
+      setActiveHostedClipId(currentUploadId);
+      setActiveUploadId(null);
+    } else if (previousWasHosted) {
+      setActiveHostedClipId(null);
+    }
     if (previous && previous !== currentUploadId) {
       const prev = hostedClipsRef.current.get(previous);
       if (prev && (prev.manual || prev.retired)) {
@@ -383,7 +639,7 @@ export function useLiveCapture({
         busy = false;
       }
     };
-    const timer = window.setInterval(() => void poll(), 1000);
+    const timer = window.setInterval(() => void poll(), 2000);
     return () => {
       cancelled = true;
       controller.abort();
@@ -456,7 +712,25 @@ export function useLiveCapture({
       try {
         const mode = runtimeRef.current ?? (await getRuntimeMode());
         runtimeRef.current = mode;
-        const info = await startLiveStream(payload, controller.signal);
+        let localRelayBase: string | null = null;
+        let info: LiveSessionInfo;
+        if (mode === 'workers') {
+          localRelayBase = await findLocalRelayBase();
+          if (localRelayBase) {
+            try {
+              info = await startLocalRelaySession(localRelayBase, payload, controller.signal);
+            } catch (error) {
+              if (controller.signal.aborted || isAbortError(error)) throw error;
+              if (!(error instanceof LocalRelayUnavailableError)) throw error;
+              localRelayBase = null;
+              info = await startLiveStream(payload, controller.signal);
+            }
+          } else {
+            info = await startLiveStream(payload, controller.signal);
+          }
+        } else {
+          info = await startLiveStream(payload, controller.signal);
+        }
         if (controller.signal.aborted) {
           if (mode !== 'workers') void stopLiveStream(info.id).catch(() => {});
           return;
@@ -468,7 +742,9 @@ export function useLiveCapture({
         if (mode === 'workers') {
           if (!info.playbackUrl) throw new Error('The live stream did not return a playback URL.');
           const sessionId = info.id;
-          const engine = new HostedLiveSession(info, {
+          const engine = new HostedLiveSession(
+            info,
+            {
             onUpdate: (next) => {
               if (!mountedRef.current) return;
               if (!hostedEnginesRef.current.has(next.id)) return;
@@ -485,15 +761,26 @@ export function useLiveCapture({
                 return;
               }
               registerHostedClip(result, sessionId, false);
+              const sessionTitle =
+                sessionsRef.current.find((session) => session.id === sessionId)?.title ??
+                'another stream';
+              void persistHostedClip(result, sessionId, sessionTitle, false).then((saved) => {
+                if (!saved && mountedRef.current) {
+                  onToastRef.current(
+                    'An auto clip could not be saved for reload. It is still in the live list for now.',
+                  );
+                }
+                if (saved && mountedRef.current) {
+                  const activeEngine = hostedEnginesRef.current.get(sessionId);
+                  activeEngine?.pauseAfterClipSaved();
+                }
+              });
               const nextSource = clipSourceFromAnalysis(result, result.analysis);
               const applied = onAutoCapturedRef.current(
                 nextSource,
                 result.analysis.moments,
                 sessionId,
               );
-              const sessionTitle =
-                sessionsRef.current.find((session) => session.id === sessionId)?.title ??
-                'another stream';
               onToastRef.current(
                 applied
                   ? `Auto clip ready. ${momentCountLabel(result.analysis.moments.length)} found. Top score ${result.analysis.moments[0].score}.`
@@ -504,7 +791,9 @@ export function useLiveCapture({
               onAutoClipRemovedRef.current?.(uploadId);
               retireHostedClip(uploadId);
             },
-          });
+            },
+            { relayBase: localRelayBase ?? undefined },
+          );
           hostedEnginesRef.current.set(sessionId, engine);
           const initialInfo = engine.info();
           const currentSessions = sessionsRef.current;
@@ -514,8 +803,14 @@ export function useLiveCapture({
               : [...currentSessions, initialInfo],
           );
           engine.start();
+          const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+          if (hidden) engine.pauseForVisibility();
           onStarted();
-          onToast('Live stream connected. Buffer is filling.');
+          onToast(
+            hidden
+              ? 'Live stream connected. Capture is paused while this tab is hidden.'
+              : 'Live stream connected. Buffer is filling.',
+          );
           return;
         }
         const existing = sessionsRef.current;
@@ -555,6 +850,7 @@ export function useLiveCapture({
       commitSessions,
       enqueueAutoClips,
       registerHostedClip,
+      persistHostedClip,
       retireHostedClip,
     ],
   );
@@ -648,10 +944,25 @@ export function useLiveCapture({
     [commitSessions, markCapturing, markStopping, onToast, retireSessionHostedClips],
   );
 
+  const resumeLive = useCallback(
+    (id: string) => {
+      if (runtimeRef.current !== 'workers') return;
+      const engine = hostedEnginesRef.current.get(id);
+      if (!engine) return;
+      engine.resume();
+      onToast('Live capture resumed. Buffer is filling.');
+    },
+    [onToast],
+  );
+
   const captureLive = useCallback(
     async (id: string) => {
       const current = sessionsRef.current.find((session) => session.id === id);
       if (!current || capturingIdsRef.current.has(id)) return;
+      if (current.paused) {
+        onToast('Capture is paused. Tap Resume live first.');
+        return;
+      }
       if (!current.ready) {
         onToast('Still buffering. Wait a few seconds and try again.');
         return;
@@ -668,11 +979,20 @@ export function useLiveCapture({
             URL.revokeObjectURL(result.videoUrl);
             return;
           }
+          const sessionTitle = current.title;
+          const saved = await persistHostedClip(result, id, sessionTitle, true);
+          if (!mountedRef.current || hostedEnginesRef.current.get(id) !== engine) {
+            URL.revokeObjectURL(result.videoUrl);
+            return;
+          }
           registerHostedClip(result, id, true);
+          if (saved) engine.pauseAfterClipSaved();
           const nextSource = clipSourceFromAnalysis(result, result.analysis);
           onCaptured(nextSource, result.analysis.moments, id);
           onToast(
-            `Live clip captured. ${momentCountLabel(result.analysis.moments.length)} found. Top score ${result.analysis.moments[0].score}.`,
+            saved
+              ? `Live clip captured. ${momentCountLabel(result.analysis.moments.length)} found. Top score ${result.analysis.moments[0].score}.`
+              : `Live clip captured, but it could not be saved for reload. Use it now before closing this tab. ${momentCountLabel(result.analysis.moments.length)} found. Top score ${result.analysis.moments[0].score}.`,
           );
         } catch (error) {
           onToast(
@@ -727,11 +1047,14 @@ export function useLiveCapture({
         markCapturing(id, false);
       }
     },
-    [windowSeconds, onCaptured, onToast, markCapturing, registerHostedClip],
+    [windowSeconds, onCaptured, onToast, markCapturing, registerHostedClip, persistHostedClip],
   );
 
   return {
     sessions,
+    savedClips,
+    openSavedClip,
+    deleteSavedClip,
     starting,
     startError,
     capturingIds,
@@ -740,6 +1063,7 @@ export function useLiveCapture({
     startLive,
     cancelStart,
     stopLive,
+    resumeLive,
     captureLive,
     toggleAutoClip,
     setWindowSeconds,

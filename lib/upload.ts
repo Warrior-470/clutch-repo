@@ -1,5 +1,8 @@
 export const MAX_UPLOAD_MB = 500;
 export const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
+/** The hosted preview keeps imports in browser storage, so it uses a smaller cap. */
+export const MAX_BROWSER_UPLOAD_MB = 100;
+export const MAX_BROWSER_UPLOAD_BYTES = MAX_BROWSER_UPLOAD_MB * 1024 * 1024;
 
 export const UPLOAD_EXTENSIONS = ['mp4', 'mov', 'm4v', 'webm', 'mkv'] as const;
 
@@ -44,6 +47,18 @@ export function getUploadExtension(fileName: string, mime = ''): string {
 
 export function isSupportedUpload(fileName: string, mime = ''): boolean {
   return getUploadExtension(fileName, mime) !== '';
+}
+
+export function titleFromFileName(fileName: string): string {
+  const base = fileName.split(/[\\/]/).pop() ?? '';
+  return (
+    base
+      .replace(/\.[^.]+$/, '')
+      .replace(/[_-]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 64) || 'Untitled stream'
+  );
 }
 
 const UPLOAD_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

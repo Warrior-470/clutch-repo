@@ -10,6 +10,7 @@ import {
   runCommand,
 } from '@/lib/server/media';
 import { readUpload } from '@/lib/server/uploads';
+import { isWorkersRuntime } from '@/lib/server/runtime';
 import { buildAss } from '@/lib/server/ass';
 import { clampNumber, slugifyTitle } from '@/lib/captions';
 import {
@@ -59,6 +60,12 @@ function cleanCues(input: unknown): Cue[] {
 }
 
 export async function POST(req: NextRequest) {
+  if (isWorkersRuntime()) {
+    return jsonError(
+      'MP4 export is unavailable in this hosted preview because it needs native FFmpeg. Run Clutch locally to render clips.',
+      501,
+    );
+  }
   let body: unknown;
   try {
     body = await req.json();

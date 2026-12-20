@@ -3,7 +3,12 @@ import { isWorkersRuntime } from '@/lib/server/runtime';
 import { LiveError, startLiveSession, stopLiveSession } from '@/lib/server/live';
 import { checkLiveUrl, checkTwitchChannel, normalizeLiveWindow } from '@/lib/live';
 import { resolveTwitchPlayback, TwitchError } from '@/lib/server/twitch';
-import { isSameOriginRequest } from '@/lib/server/request';
+import {
+  isLocalRelayRequest,
+  isSameOriginRequest,
+  relayOptionsResponse,
+  withRelayCors,
+} from '@/lib/server/request';
 import {
   createRelayPath,
   isRelayConfigured,
@@ -113,6 +118,14 @@ export async function POST(req: NextRequest) {
     return startHostedSession(body as Record<string, unknown>);
   }
 
+  // The local Node server can also act as the signed relay for browser-managed live capture.
+  if ((body as { relay?: unknown }).relay === true) {
+    if (!isLocalRelayRequest(req)) {
+      return jsonError('This route is only available inside Clutch.', 403);
+    }
+    return withRelayCors(req, await startHostedSession(body as Record<string, unknown>));
+  }
+
   try {
     const info = await startLiveSession(
       body as {
@@ -132,4 +145,8 @@ export async function POST(req: NextRequest) {
     console.error('[live] start failed');
     return jsonError('Could not start live capture. Try again.', 500);
   }
+}
+
+export function OPTIONS(req: NextRequest) {
+  return relayOptionsResponse(req);
 }

@@ -4,6 +4,8 @@ export interface UploadUiState {
   phase: UploadPhase;
   fileName?: string;
   progress: number;
+  /** True when the hosted preview reads and saves the file in this browser. */
+  local?: boolean;
   error?: string;
 }
 

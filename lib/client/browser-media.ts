@@ -44,6 +44,98 @@ export async function transmuxTsToMp4(parts: Uint8Array[]): Promise<Blob> {
   return new Blob(blobParts, { type: 'video/mp4' });
 }
 
+interface Mp4Box {
+  type: string;
+  start: number;
+  bodyStart: number;
+  end: number;
+}
+
+function scanMp4Boxes(bytes: Uint8Array, view: DataView, start: number, end: number): Mp4Box[] {
+  const boxes: Mp4Box[] = [];
+  let offset = start;
+  while (offset + 8 <= end) {
+    let size = view.getUint32(offset);
+    const type = String.fromCharCode(
+      bytes[offset + 4],
+      bytes[offset + 5],
+      bytes[offset + 6],
+      bytes[offset + 7],
+    );
+    let header = 8;
+    if (size === 1) {
+      if (offset + 16 > end) break;
+      size = Number(view.getBigUint64(offset + 8));
+      header = 16;
+    } else if (size === 0) {
+      size = end - offset;
+    }
+    if (size < header || offset + size > end) break;
+    boxes.push({ type, start: offset, bodyStart: offset + header, end: offset + size });
+    offset += size;
+  }
+  return boxes;
+}
+
+/**
+ * Moves one movie fragment onto the clip timeline. Source HLS segments carry
+ * stream-wide decode times, so each track is shifted by its first decode time.
+ */
+function rebaseMp4Fragment(fragment: Uint8Array, trackBases: Map<number, number>): void {
+  const view = new DataView(fragment.buffer, fragment.byteOffset, fragment.byteLength);
+  for (const moof of scanMp4Boxes(fragment, view, 0, fragment.byteLength)) {
+    if (moof.type !== 'moof') continue;
+    for (const traf of scanMp4Boxes(fragment, view, moof.bodyStart, moof.end)) {
+      if (traf.type !== 'traf') continue;
+      let trackId = -1;
+      let tfdt: Mp4Box | null = null;
+      for (const child of scanMp4Boxes(fragment, view, traf.bodyStart, traf.end)) {
+        if (child.type === 'tfhd') trackId = view.getUint32(child.bodyStart + 4);
+        else if (child.type === 'tfdt') tfdt = child;
+      }
+      if (!tfdt || trackId < 0) continue;
+      const version = fragment[tfdt.bodyStart];
+      const timeOffset = tfdt.bodyStart + 4;
+      if (timeOffset + (version === 1 ? 8 : 4) > tfdt.end) continue;
+      const raw = version === 1 ? Number(view.getBigUint64(timeOffset)) : view.getUint32(timeOffset);
+      let base = trackBases.get(trackId);
+      if (base === undefined) {
+        base = raw;
+        trackBases.set(trackId, base);
+      }
+      const next = Math.max(0, raw - base);
+      if (version === 1) {
+        view.setBigUint64(timeOffset, BigInt(next));
+      } else {
+        view.setUint32(timeOffset, Math.min(0xffffffff, next));
+      }
+    }
+  }
+}
+
+/**
+ * Joins fMP4/CMAF HLS segments (an init segment plus media fragments) into one
+ * playable MP4 blob. Event boxes are dropped and track times start at zero.
+ */
+export function buildFmp4Clip(init: Uint8Array, parts: Uint8Array[]): Blob {
+  const blobParts: BlobPart[] = [new Uint8Array(init)];
+  const trackBases = new Map<number, number>();
+  for (const part of parts) {
+    const view = new DataView(part.buffer, part.byteOffset, part.byteLength);
+    for (const box of scanMp4Boxes(part, view, 0, part.byteLength)) {
+      if (box.type === 'emsg' || box.type === 'sidx') continue;
+      if (box.type === 'moof') {
+        const fragment = part.slice(box.start, box.end);
+        rebaseMp4Fragment(fragment, trackBases);
+        blobParts.push(fragment);
+      } else {
+        blobParts.push(new Uint8Array(part.subarray(box.start, box.end)));
+      }
+    }
+  }
+  return new Blob(blobParts, { type: 'video/mp4' });
+}
+
 /* ------------------------------------------------------------------ */
 /* Browser audio analysis for live clips                               */
 /* ------------------------------------------------------------------ */
@@ -194,6 +286,58 @@ async function transcribeWav(wav: Uint8Array): Promise<{
     throw new Error(payload.error || `Speech-to-text failed (status ${response.status}).`);
   }
   return payload;
+}
+
+/** Reads the duration and checks that a local file has a playable video track. */
+export function readBrowserVideoDuration(blob: Blob): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const video = document.createElement('video');
+    let settled = false;
+    const finish = (duration?: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      video.removeAttribute('src');
+      video.load();
+      video.remove();
+      URL.revokeObjectURL(url);
+      if (duration !== undefined && Number.isFinite(duration) && duration > 0) resolve(duration);
+      else reject(new Error('Could not read that video. Try an MP4 (H.264) file.'));
+    };
+    const timer = window.setTimeout(() => finish(), 15000);
+    video.preload = 'metadata';
+    video.muted = true;
+    video.playsInline = true;
+    video.style.cssText =
+      'position:fixed;left:-10000px;top:0;width:2px;height:2px;opacity:0;pointer-events:none;';
+    video.addEventListener(
+      'loadedmetadata',
+      () => {
+        if (video.videoWidth <= 0 || video.videoHeight <= 0) {
+          finish();
+          return;
+        }
+        if (Number.isFinite(video.duration) && video.duration > 0) {
+          finish(video.duration);
+          return;
+        }
+        // Some WebM files report Infinity until the browser seeks to the end.
+        const readEnd = () => finish(video.duration);
+        video.addEventListener('durationchange', readEnd);
+        video.addEventListener('timeupdate', readEnd);
+        try {
+          video.currentTime = 1e101;
+        } catch {
+          finish();
+        }
+      },
+      { once: true },
+    );
+    video.addEventListener('error', () => finish(), { once: true });
+    video.src = url;
+    document.body.appendChild(video);
+  });
 }
 
 /** Builds energy, caption cues and moments for a live clip blob in the browser. */
@@ -592,10 +736,12 @@ export async function renderClipInBrowser(
   request: ExportRequest,
 ): Promise<{ blob: Blob; fileName: string }> {
   const sourceUrl =
-    request.sourceKind === 'demo'
+    request.videoUrl ||
+    (request.sourceKind === 'demo'
       ? '/demo/stream.mp4'
-      : request.videoUrl ||
-        (request.uploadId ? `/api/upload?id=${encodeURIComponent(request.uploadId)}` : '');
+      : request.uploadId
+        ? `/api/upload?id=${encodeURIComponent(request.uploadId)}`
+        : '');
   if (!sourceUrl) throw new Error('The source video is not available.');
   if (typeof MediaRecorder === 'undefined') {
     throw new Error('This browser cannot render video. Use a recent Chrome, Edge, or Safari.');

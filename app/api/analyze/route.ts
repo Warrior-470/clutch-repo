@@ -11,6 +11,8 @@ import {
   type EnergyData,
 } from '@/lib/server/media';
 import { readUpload } from '@/lib/server/uploads';
+import { isWorkersRuntime } from '@/lib/server/runtime';
+import { transcribeWithDeepgram } from '@/lib/server/deepgram';
 import { findMoments } from '@/lib/highlights';
 import type { AnalysisResult, WordTimestamp } from '@/lib/types';
 import { isUploadId } from '@/lib/upload';
@@ -19,54 +21,18 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
 
-async function transcribeWithDeepgram(audio: Buffer, key: string): Promise<WordTimestamp[]> {
-  const model = process.env.DEEPGRAM_MODEL?.trim() || 'nova-3';
-  const params = new URLSearchParams({
-    model,
-    smart_format: 'true',
-    punctuate: 'true',
-    filler_words: 'false',
-    language: 'en',
-  });
-  const response = await fetch(`https://api.deepgram.com/v1/listen?${params.toString()}`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Token ${key}`,
-      'Content-Type': 'audio/wav',
-    },
-    body: audio as unknown as BodyInit,
-    signal: AbortSignal.timeout(240_000),
-  });
-
-  if (!response.ok) {
-    let detail = '';
-    try {
-      const payload = (await response.json()) as { err_msg?: string; reason?: string };
-      detail = payload.err_msg || payload.reason || '';
-    } catch {
-      detail = '';
-    }
-    if (response.status === 401 || response.status === 403) {
-      throw new Error('Deepgram rejected the API key. Check DEEPGRAM_API_KEY and try again.');
-    }
-    throw new Error(
-      `Deepgram could not transcribe this audio${detail ? `: ${detail}` : ''} (status ${response.status}).`,
-    );
-  }
-
-  const payload = (await response.json()) as {
-    results?: {
-      channels?: Array<{
-        alternatives?: Array<{ words?: WordTimestamp[] }>;
-      }>;
-    };
-  };
-  return payload.results?.channels?.[0]?.alternatives?.[0]?.words ?? [];
-}
-
 const EVEN_SPLIT_NOTICE = 'No usable sound was found, so clips were split evenly and have no captions.';
 
 export async function POST(req: NextRequest) {
+  if (isWorkersRuntime()) {
+    return Response.json(
+      {
+        error:
+          'Stream analysis is unavailable in this hosted preview because it needs native FFmpeg. Run Clutch locally to analyze streams.',
+      },
+      { status: 501 },
+    );
+  }
   let body: unknown;
   try {
     body = await req.json();

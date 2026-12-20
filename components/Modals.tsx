@@ -9,10 +9,10 @@ import {
   type MouseEvent,
   type ReactNode,
 } from 'react';
-import { Check, CircleAlert, Download, Film, LoaderCircle, Radio, Upload, X } from 'lucide-react';
+import { Check, CircleAlert, Download, Film, LoaderCircle, Radio, Trash2, Upload, X } from 'lucide-react';
 import { formatBytes, formatSeconds, formatTime } from '@/lib/captions';
 import { formatLiveWindow, LIVE_WINDOW_OPTIONS } from '@/lib/live';
-import { UPLOAD_FORMAT_ERROR, UPLOAD_LIMIT_HINT } from '@/lib/upload';
+import { MAX_BROWSER_UPLOAD_MB, UPLOAD_FORMAT_ERROR, UPLOAD_LIMIT_HINT } from '@/lib/upload';
 import type { ExportUiState, UploadUiState } from '@/lib/client/ui-state';
 
 const FOCUSABLE_SELECTOR =
@@ -145,6 +145,10 @@ export function UploadModal({ state, onClose, onRetry }: UploadModalProps) {
   if (state.phase === 'idle') return null;
 
   const percent = Math.round(state.progress * 100);
+  const local = Boolean(state.local);
+  const limitHint = local
+    ? `MP4 · MOV · M4V · WebM · MKV · up to ${MAX_BROWSER_UPLOAD_MB} MB`
+    : UPLOAD_LIMIT_HINT;
 
   return (
     <ModalShell
@@ -192,11 +196,17 @@ export function UploadModal({ state, onClose, onRetry }: UploadModalProps) {
         <>
           <span className="modal-kicker">Import stream</span>
           <h2 className="modal-title" id="upload-modal-title">
-            {uploading ? 'Sending your stream up.' : 'Finding the good parts.'}
+            {uploading
+              ? local
+                ? 'Reading your file.'
+                : 'Sending your stream up.'
+              : 'Finding the good parts.'}
           </h2>
           <p className="modal-copy">
             {uploading
-              ? 'Keep this tab open while the file uploads. Big VODs can take a moment.'
+              ? local
+                ? 'Keep this tab open while Clutch reads the file. It stays in this browser for next time.'
+                : 'Keep this tab open while the file uploads. Big VODs can take a moment.'
               : 'Clutch is reading the audio and scoring every stretch of the stream. Long streams can take a minute.'}
           </p>
 
@@ -215,8 +225,10 @@ export function UploadModal({ state, onClose, onRetry }: UploadModalProps) {
               />
             </div>
             <div className="progress-meta">
-              <span>{uploading ? `Uploading ${percent}%` : 'Analyzing audio…'}</span>
-              <span>{uploading ? UPLOAD_LIMIT_HINT : `${formatTime(elapsed)} elapsed`}</span>
+              <span>
+                {uploading ? (local ? `Reading file ${percent}%` : `Uploading ${percent}%`) : 'Analyzing audio…'}
+              </span>
+              <span>{uploading ? limitHint : `${formatTime(elapsed)} elapsed`}</span>
             </div>
           </div>
 
@@ -272,6 +284,11 @@ export function LiveModal({
     event.preventDefault();
     if (connecting || !url.trim()) return;
     onStart({ kind: mode, value: url, autoClip });
+  };
+
+  const switchToStreamUrl = () => {
+    setMode('url');
+    if (!/^https?:\/\//i.test(url.trim())) setUrl('');
   };
 
   return (
@@ -404,6 +421,14 @@ export function LiveModal({
             <CircleAlert size={15} aria-hidden="true" />
             <span>{error}</span>
           </p>
+        )}
+
+        {error && mode === 'twitch' && !connecting && (
+          <div className="live-fallback">
+            <button type="button" className="btn btn-quiet btn-sm" onClick={switchToStreamUrl}>
+              Use a stream URL instead
+            </button>
+          </div>
         )}
 
         {connecting && (
@@ -599,6 +624,76 @@ export function ExportModal({ state, onClose, onRetry }: ExportModalProps) {
           </div>
         </>
       )}
+    </ModalShell>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Delete confirmation modal                                           */
+/* ------------------------------------------------------------------ */
+
+interface DeleteClipModalProps {
+  open: boolean;
+  title: string;
+  kind: 'live' | 'upload';
+  deleting: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}
+
+export function DeleteClipModal({
+  open,
+  title,
+  kind,
+  deleting,
+  onCancel,
+  onConfirm,
+}: DeleteClipModalProps) {
+  if (!open) return null;
+  const noun = kind === 'upload' ? 'uploaded stream' : 'live clip';
+  return (
+    <ModalShell
+      labelledBy="delete-modal-title"
+      role="alertdialog"
+      className="modal delete-modal"
+      onClose={deleting ? undefined : onCancel}
+      closeOnBackdrop={!deleting}
+      focusKey={deleting ? 'deleting' : 'idle'}
+    >
+      <div className="modal-top">
+        <span className="modal-icon is-error">
+          <Trash2 size={22} aria-hidden="true" />
+        </span>
+        <button
+          type="button"
+          className="icon-btn modal-close"
+          onClick={onCancel}
+          disabled={deleting}
+          aria-label="Close delete dialog"
+        >
+          <X size={18} aria-hidden="true" />
+        </button>
+      </div>
+      <span className="modal-kicker">Delete clip</span>
+      <h2 className="modal-title" id="delete-modal-title">
+        Delete &ldquo;{title}&rdquo;?
+      </h2>
+      <p className="modal-copy">
+        This removes the {noun} and its edits from this browser. You cannot undo this.
+      </p>
+      <div className="modal-actions">
+        <button type="button" className="btn btn-quiet" onClick={onCancel} disabled={deleting}>
+          Keep clip
+        </button>
+        <button type="button" className="btn btn-danger" onClick={onConfirm} disabled={deleting}>
+          {deleting ? (
+            <LoaderCircle size={16} className="spin" aria-hidden="true" />
+          ) : (
+            <Trash2 size={16} aria-hidden="true" />
+          )}
+          <span>{deleting ? 'Deleting…' : 'Delete clip'}</span>
+        </button>
+      </div>
     </ModalShell>
   );
 }

@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server';
 import { isLiveSessionId } from '@/lib/live';
+import { isWorkersRuntime } from '@/lib/server/runtime';
 import { getActiveTwitchSessionInfo, getLiveSessionInfo } from '@/lib/server/live';
 
 export const runtime = 'nodejs';
@@ -10,6 +11,12 @@ function jsonError(message: string, status: number): Response {
 }
 
 export async function GET(req: NextRequest) {
+  if (isWorkersRuntime()) {
+    return jsonError(
+      'Live capture is unavailable in this hosted preview because it needs native FFmpeg. Run Clutch locally to clip a live stream.',
+      501,
+    );
+  }
   const id = req.nextUrl.searchParams.get('id');
   if (id !== null && !isLiveSessionId(id)) return jsonError('Invalid live session.', 400);
   try {

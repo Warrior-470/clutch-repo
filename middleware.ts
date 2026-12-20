@@ -31,10 +31,27 @@ function unauthorized(request: NextRequest): NextResponse {
   });
 }
 
-function allowed(): NextResponse {
+function isRepeatAsset(pathname: string): boolean {
+  return pathname.startsWith('/demo/') || pathname.startsWith('/fonts/');
+}
+
+function passThrough(request: NextRequest): NextResponse {
+  const response = NextResponse.next();
+  if (isRepeatAsset(request.nextUrl.pathname)) {
+    response.headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+  }
+  return response;
+}
+
+function allowed(request: NextRequest): NextResponse {
   const response = NextResponse.next();
   response.headers.set('Vary', 'Authorization');
-  response.headers.set('Cache-Control', 'private, no-store');
+  response.headers.set(
+    'Cache-Control',
+    isRepeatAsset(request.nextUrl.pathname)
+      ? 'public, max-age=31536000, immutable'
+      : 'private, no-store',
+  );
   return response;
 }
 
@@ -44,7 +61,7 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
   const expectedPassword = process.env.CLUTCH_ACCESS_PASSWORD;
   const requireAuth = process.env.CLUTCH_REQUIRE_AUTH === '1' || process.env.CLUTCH_REQUIRE_AUTH === 'true';
   if (!expectedPassword) {
-    return requireAuth ? unauthorized(request) : NextResponse.next();
+    return requireAuth ? unauthorized(request) : passThrough(request);
   }
 
   const expectedUser = process.env.CLUTCH_ACCESS_USER?.trim() || 'clutch';
@@ -68,7 +85,7 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
   if (!(await safeEqual(user, expectedUser)) || !(await safeEqual(password, expectedPassword))) {
     return unauthorized(request);
   }
-  return allowed();
+  return allowed(request);
 }
 
 export const config = {

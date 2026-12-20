@@ -1,19 +1,25 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
-import { CircleAlert, Radio, RotateCcw, Scissors, Upload, X } from 'lucide-react';
+import { CircleAlert, Radio, RotateCcw, Scissors, Trash2, Upload, X } from 'lucide-react';
 import ClipPreview from './ClipPreview';
 import ClipSettings from './ClipSettings';
 import LiveBar from './LiveBar';
 import MomentsList from './MomentsList';
 import Timeline, { type TimelineClip } from './Timeline';
 import TwitchWatch from './TwitchWatch';
-import { ExportModal, LiveModal, UploadModal } from './Modals';
+import { DeleteClipModal, ExportModal, LiveModal, UploadModal } from './Modals';
 import { useClipExport } from '@/lib/client/useClipExport';
 import { useClipPlayback } from '@/lib/client/useClipPlayback';
 import { useLiveCapture } from '@/lib/client/useLiveCapture';
 import { useStreamImport } from '@/lib/client/useStreamImport';
-import { demoMoments, demoSource } from '@/lib/demo';
+import {
+  clipEditsKeyForUpload,
+  DEMO_EDITS_KEY,
+  loadClipEdits,
+  saveClipEdits,
+} from '@/lib/client/clip-edits';
+import { demoMoments, demoSource, loadDemoVideoUrl } from '@/lib/demo';
 import { clampNumber, defaultClipHeader, formatClipLength, formatTime } from '@/lib/captions';
 import { LIVE_AUTO_HISTORY_LIMIT, LIVE_MAX_SESSIONS } from '@/lib/live';
 import {
@@ -40,8 +46,36 @@ interface AutoClipEntry {
   moments: Moment[];
 }
 
+interface SavedClipEntry {
+  kind: 'live' | 'upload';
+  uploadId: string;
+  title: string;
+  score: number;
+  createdAt: number;
+  subtitle: string;
+}
+
+interface DeleteTarget {
+  uploadId: string;
+  title: string;
+  kind: 'live' | 'upload';
+}
+
 function momentStartTime(range: ClipRange): number {
   return range.start + Math.min(2.2, (range.end - range.start) * 0.25);
+}
+
+function editsKeyForSource(source: StreamSource): string | null {
+  if (source.uploadId) return clipEditsKeyForUpload(source.uploadId);
+  return source.kind === 'demo' ? DEMO_EDITS_KEY : null;
+}
+
+function storedTrimFor(trim: ClipRange | undefined, moment: Moment): ClipRange | undefined {
+  if (!trim || !Number.isFinite(trim.start) || !Number.isFinite(trim.end)) return undefined;
+  const length = trim.end - trim.start;
+  if (trim.start < moment.start - 0.05 || trim.end > moment.end + 0.05) return undefined;
+  if (length < MIN_CLIP_SECONDS - 0.05 || length > MAX_CLIP_SECONDS + 0.05) return undefined;
+  return trim;
 }
 
 function rankBasisFor(source: StreamSource): string {
@@ -51,6 +85,7 @@ function rankBasisFor(source: StreamSource): string {
 
 export default function Studio() {
   const [source, setSource] = useState<StreamSource>(demoSource);
+  const [demoVideoUrl, setDemoVideoUrl] = useState('');
   const [moments, setMoments] = useState<Moment[]>(demoMoments);
   const [selectedId, setSelectedId] = useState<string>(FIRST_MOMENT.id);
   const [titles, setTitles] = useState<Record<string, string>>({});
@@ -60,9 +95,12 @@ export default function Studio() {
   const [layout, setLayout] = useState<FrameLayout>('crop');
   const [focusX, setFocusX] = useState(0.5);
   const [captionsOn, setCaptionsOn] = useState(true);
+  const [editsReadyKey, setEditsReadyKey] = useState<string | null>(null);
   const [noticeDismissed, setNoticeDismissed] = useState(false);
   const [liveModalOpen, setLiveModalOpen] = useState(false);
   const [autoHistory, setAutoHistory] = useState<AutoClipEntry[]>([]);
+  const [pendingDelete, setPendingDelete] = useState<DeleteTarget | null>(null);
+  const [deletingClip, setDeletingClip] = useState(false);
   const [toast, setToast] = useState<{ id: number; message: string } | null>(null);
 
   const pageRef = useRef<HTMLDivElement>(null);
@@ -73,6 +111,25 @@ export default function Studio() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const modalOpenerRef = useRef<HTMLElement | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadDemoVideoUrl()
+      .then((url) => {
+        if (!cancelled) setDemoVideoUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setDemoVideoUrl(demoSource.videoUrl);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const previewSource = useMemo(
+    () => (source.kind === 'demo' ? { ...source, videoUrl: demoVideoUrl } : source),
+    [source, demoVideoUrl],
+  );
 
   const selectedMoment = useMemo(
     () => moments.find((moment) => moment.id === selectedId) ?? moments[0],
@@ -156,13 +213,37 @@ export default function Studio() {
     handleVideoReady,
     handleVideoError,
   } = useClipPlayback({
-    source,
+    source: previewSource,
     clipStart,
     clipEnd,
     layout,
     initialTime: INITIAL_TIME,
     onBlockedPlay: handleBlockedPlay,
   });
+
+  const applyStoredEdits = useCallback(
+    (key: string | null, nextMoments: Moment[], fallbackSelectedId: string): ClipRange => {
+      const saved = key ? loadClipEdits(key) : null;
+      const selected =
+        saved?.selectedId && nextMoments.some((moment) => moment.id === saved.selectedId)
+          ? saved.selectedId
+          : fallbackSelectedId;
+      const selectedNext =
+        nextMoments.find((moment) => moment.id === selected) ?? nextMoments[0];
+      const trim = storedTrimFor(saved?.trims[selected], selectedNext);
+      setSelectedId(selected);
+      setTitles(saved?.titles ?? {});
+      setHeaders(saved?.headers ?? {});
+      setTrims(saved?.trims ?? {});
+      setStyleId(saved?.styleId ?? 'punch');
+      setLayout(saved?.layout ?? 'crop');
+      setFocusX(saved?.focusX ?? 0.5);
+      setCaptionsOn(saved?.captionsOn ?? true);
+      setEditsReadyKey(key);
+      return trim ?? { start: selectedNext.start, end: selectedNext.end };
+    },
+    [],
+  );
 
   const applyAnalysis = useCallback(
     (
@@ -172,29 +253,58 @@ export default function Studio() {
       autoReplaceable = false,
     ) => {
       const top = nextMoments[0];
-      const target = momentStartTime({ start: top.start, end: top.end });
       autoReplaceSessionIdRef.current = autoReplaceable ? sessionId : null;
       setSource(nextSource);
       setMoments(nextMoments);
-      setSelectedId(top.id);
-      setTitles({});
-      setHeaders({});
-      setTrims({});
-      setStyleId('punch');
-      setLayout('crop');
-      setFocusX(0.5);
-      setCaptionsOn(true);
       setNoticeDismissed(false);
-      resetPlayback(target);
+      const targetRange = applyStoredEdits(editsKeyForSource(nextSource), nextMoments, top.id);
+      resetPlayback(momentStartTime(targetRange));
     },
-    [resetPlayback],
+    [resetPlayback, applyStoredEdits],
   );
+
+  const editsKey = editsKeyForSource(source);
+  const hydratedDemoEditsRef = useRef(false);
+  useEffect(() => {
+    if (hydratedDemoEditsRef.current) return;
+    hydratedDemoEditsRef.current = true;
+    if (editsKey !== DEMO_EDITS_KEY) return;
+    const saved = loadClipEdits(DEMO_EDITS_KEY);
+    if (!saved) {
+      setEditsReadyKey(DEMO_EDITS_KEY);
+      return;
+    }
+    const targetRange = applyStoredEdits(DEMO_EDITS_KEY, demoMoments, FIRST_MOMENT.id);
+    resetPlayback(momentStartTime(targetRange));
+  }, [applyStoredEdits, editsKey, resetPlayback]);
+
+  useEffect(() => {
+    if (!editsKey || editsReadyKey !== editsKey) return;
+    saveClipEdits(editsKey, {
+      titles,
+      headers,
+      trims,
+      styleId,
+      layout,
+      focusX,
+      captionsOn,
+      selectedId,
+    });
+  }, [editsKey, editsReadyKey, titles, headers, trims, styleId, layout, focusX, captionsOn, selectedId]);
 
   const markClipEdited = useCallback(() => {
     autoReplaceSessionIdRef.current = null;
   }, []);
 
-  const { uploadState, startUpload, closeUpload, leaveUpload } = useStreamImport({
+  const {
+    uploadState,
+    savedUploads,
+    startUpload,
+    closeUpload,
+    leaveUpload,
+    openSavedUpload,
+    deleteUpload,
+  } = useStreamImport({
     currentUploadId: source.uploadId,
     onImported: applyAnalysis,
     onToast: showToast,
@@ -240,6 +350,9 @@ export default function Studio() {
 
   const {
     sessions: liveSessions,
+    savedClips: savedHostedClips,
+    openSavedClip,
+    deleteSavedClip,
     starting: liveStarting,
     startError: liveStartError,
     capturingIds: liveCapturingIds,
@@ -248,6 +361,7 @@ export default function Studio() {
     startLive,
     cancelStart,
     stopLive,
+    resumeLive,
     captureLive,
     toggleAutoClip,
     setWindowSeconds: setLiveWindowSeconds,
@@ -278,7 +392,10 @@ export default function Studio() {
   }, []);
 
   const modalOpen =
-    uploadState.phase !== 'idle' || exportState.phase !== 'idle' || liveModalOpen;
+    uploadState.phase !== 'idle' ||
+    exportState.phase !== 'idle' ||
+    liveModalOpen ||
+    pendingDelete !== null;
 
   // While a dialog is open the page behind it is inert. Playback pauses, the
   // body cannot scroll, and focus returns to the control that opened the dialog.
@@ -295,7 +412,9 @@ export default function Studio() {
       if (page) page.inert = wasInert;
       document.body.style.overflow = previousOverflow;
       modalOpenerRef.current = null;
+      const fallback = importButtonRef.current;
       if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
+      else fallback?.focus({ preventScroll: true });
     };
   }, [modalOpen, pausePlayback]);
 
@@ -456,6 +575,46 @@ export default function Studio() {
     showToast('Back on the demo stream.');
   }, [source.kind, leaveUpload, applyAnalysis, showToast]);
 
+  const requestDeleteClip = useCallback((target: DeleteTarget, opener?: HTMLElement | null) => {
+    const active = document.activeElement;
+    modalOpenerRef.current =
+      opener ??
+      (active instanceof HTMLElement && active !== document.body ? active : importButtonRef.current);
+    setPendingDelete(target);
+  }, []);
+
+  const cancelDeleteClip = useCallback(() => {
+    if (deletingClip) return;
+    setPendingDelete(null);
+  }, [deletingClip]);
+
+  const confirmDeleteClip = useCallback(async () => {
+    if (!pendingDelete || deletingClip) return;
+    const target = pendingDelete;
+    const wasActive = source.uploadId === target.uploadId;
+    setDeletingClip(true);
+    try {
+      const deleted =
+        target.kind === 'live'
+          ? await deleteSavedClip(target.uploadId)
+          : await deleteUpload(target.uploadId);
+      if (!deleted) return;
+      if (wasActive) loadDemo();
+      showToast(
+        wasActive
+          ? target.kind === 'live'
+            ? 'Saved clip deleted. Back on the demo stream.'
+            : 'Uploaded clip deleted. Back on the demo stream.'
+          : target.kind === 'live'
+            ? 'Saved clip deleted.'
+            : 'Uploaded clip deleted.',
+      );
+      setPendingDelete(null);
+    } finally {
+      setDeletingClip(false);
+    }
+  }, [pendingDelete, deletingClip, source.uploadId, deleteSavedClip, deleteUpload, loadDemo, showToast]);
+
   const openFilePicker = useCallback(() => {
     const input = fileInputRef.current;
     if (!input) return;
@@ -510,7 +669,7 @@ export default function Studio() {
       captionStyle: styleId,
       cues: selectedMoment.cues,
       title: clipTitle.trim() || selectedMoment.title,
-      videoUrl: source.videoUrl,
+      videoUrl: source.kind === 'demo' ? previewSource.videoUrl || source.videoUrl : source.videoUrl,
       header: clipHeader,
       rank: selectedIndex + 1,
       score: selectedMoment.score,
@@ -520,6 +679,7 @@ export default function Studio() {
     source.kind,
     source.uploadId,
     source.videoUrl,
+    previewSource.videoUrl,
     clipStart,
     clipEnd,
     layout,
@@ -532,6 +692,34 @@ export default function Studio() {
     selectedIndex,
     runExport,
   ]);
+
+  const savedEntries = useMemo<SavedClipEntry[]>(() => {
+    const activeSessionIds = new Set(liveSessions.map((session) => session.id));
+    const shownAutoIds = new Set(autoHistory.map((entry) => entry.uploadId));
+    const liveEntries: SavedClipEntry[] = savedHostedClips
+      .filter(
+        (clip) =>
+          clip.manual ||
+          !(activeSessionIds.has(clip.sessionId) && shownAutoIds.has(clip.uploadId)),
+      )
+      .map((clip) => ({
+        kind: 'live',
+        uploadId: clip.uploadId,
+        title: clip.title,
+        score: clip.score,
+        createdAt: clip.createdAt,
+        subtitle: clip.sessionTitle,
+      }));
+    const uploadEntries: SavedClipEntry[] = savedUploads.map((upload) => ({
+      kind: 'upload',
+      uploadId: upload.uploadId,
+      title: upload.title,
+      score: upload.score,
+      createdAt: upload.createdAt,
+      subtitle: '',
+    }));
+    return [...uploadEntries, ...liveEntries].sort((a, b) => b.createdAt - a.createdAt);
+  }, [savedHostedClips, savedUploads, liveSessions, autoHistory]);
 
   const noticeVisible = source.kind === 'upload' && Boolean(source.notice) && !noticeDismissed;
   const cleanTitle = source.title.replace(/\s+/g, ' ').trim() || 'Your stream';
@@ -676,19 +864,85 @@ export default function Studio() {
               onWindowChange={(seconds) => setLiveWindowSeconds(seconds, liveSession.id)}
               onCapture={() => void captureLive(liveSession.id)}
               onStop={() => void stopLive(liveSession.id)}
+              onResume={() => resumeLive(liveSession.id)}
               onToggleAuto={() => void toggleAutoClip(liveSession.id)}
               onSelectAutoClip={loadAutoClip}
             />
           ))}
 
           {liveSessions.map((liveSession) =>
-            liveSession.source === 'twitch' && liveSession.twitchChannel ? (
+            liveSession.source === 'twitch' &&
+            liveSession.twitchChannel &&
+            !liveSession.paused &&
+            !liveSession.idle ? (
               <TwitchWatch
                 key={liveSession.id}
                 channel={liveSession.twitchChannel}
                 streamTitle={liveSession.streamTitle}
               />
             ) : null,
+          )}
+
+          {savedEntries.length > 0 && (
+            <section className="saved-clips card" aria-label="Saved clips">
+              <div className="saved-clips-head">
+                <span className="field-label">Saved clips</span>
+                <span className="saved-clips-copy">
+                  Saved in this browser. Open one to edit or export it. Delete asks before it removes a clip.
+                </span>
+              </div>
+              <div className="live-auto-clip-list">
+                {savedEntries.map((entry) => {
+                  const active = source.uploadId === entry.uploadId;
+                  return (
+                    <div
+                      key={`${entry.kind}-${entry.uploadId}`}
+                      className={`saved-clip-item${active ? ' is-active' : ''}`}
+                    >
+                      <button
+                        type="button"
+                        className={`auto-clip-chip${active ? ' is-active' : ''}`}
+                        onClick={() =>
+                          void (entry.kind === 'upload'
+                            ? openSavedUpload(entry.uploadId)
+                            : openSavedClip(entry.uploadId))
+                        }
+                        aria-pressed={active}
+                        title={
+                          entry.kind === 'upload'
+                            ? `Open uploaded stream ${entry.title}`
+                            : `Open ${entry.title}${entry.subtitle ? ` from ${entry.subtitle}` : ''}`
+                        }
+                      >
+                        <span className="visually-hidden">
+                          {entry.kind === 'upload' ? 'Uploaded stream: ' : 'Live clip: '}
+                        </span>
+                        <span>{entry.title}</span>
+                        <i>{entry.score}</i>
+                      </button>
+                      <button
+                        type="button"
+                        className="saved-clip-delete"
+                        onClick={(event) =>
+                          requestDeleteClip(
+                            {
+                              uploadId: entry.uploadId,
+                              title: entry.title,
+                              kind: entry.kind,
+                            },
+                            event.currentTarget,
+                          )
+                        }
+                        aria-label={`Delete ${entry.title}`}
+                        title={`Delete ${entry.title} from this browser`}
+                      >
+                        <Trash2 size={13} aria-hidden="true" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
           )}
 
           {noticeVisible && (
@@ -720,7 +974,7 @@ export default function Studio() {
             />
 
             <ClipPreview
-              source={source}
+              source={previewSource}
               cues={selectedMoment.cues}
               clipStart={clipStart}
               clipEnd={clipEnd}
@@ -804,6 +1058,14 @@ export default function Studio() {
         onWindowChange={setLiveWindowSeconds}
         onStart={handleStartLive}
         onClose={closeLiveModal}
+      />
+      <DeleteClipModal
+        open={pendingDelete !== null}
+        title={pendingDelete?.title ?? ''}
+        kind={pendingDelete?.kind ?? 'live'}
+        deleting={deletingClip}
+        onCancel={cancelDeleteClip}
+        onConfirm={() => void confirmDeleteClip()}
       />
 
       {toast && (

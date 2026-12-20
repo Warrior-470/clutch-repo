@@ -182,7 +182,7 @@ async function ensureSpeechStream() {
 async function api(pathname, options = {}, timeoutMs = 60_000) {
   const response = await fetch(`${baseUrl}${pathname}`, {
     ...options,
-    headers: options.body ? { 'Content-Type': 'application/json' } : undefined,
+    headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), Origin: baseUrl },
     cache: 'no-store',
     signal: AbortSignal.timeout(timeoutMs),
   });

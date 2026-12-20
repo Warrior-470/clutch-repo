@@ -20,6 +20,8 @@
  *   HOSTED_SMOKE_STREAM_URL        public HLS stream used for live start and proxy checks
  *   HOSTED_SMOKE_LIVE_URL          public live HLS stream used for the auto-clip checks
  *                                  (default: Unified Streaming live demo, MPEG-TS)
+ *   HOSTED_SMOKE_BYTERANGE_URL     public HLS stream that uses byte ranges
+ *                                  (default: Apple fMP4 advanced example)
  *   HOSTED_SMOKE_TWITCH_CHANNEL    Twitch channel to use for the auto-clip checks instead
  *                                  of HOSTED_SMOKE_LIVE_URL (uses fMP4 segments)
  *
@@ -46,6 +48,9 @@ const streamUrl =
 const liveUrl =
   process.env.HOSTED_SMOKE_LIVE_URL ||
   'https://demo.unified-streaming.com/k8s/live/stable/live.isml/live.m3u8';
+const byteRangeUrl =
+  process.env.HOSTED_SMOKE_BYTERANGE_URL ||
+  'https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8';
 const liveTwitch = (process.env.HOSTED_SMOKE_TWITCH_CHANNEL || '').trim();
 const speechPath = path.join(root, 'scripts', 'fixtures', 'live-speech-smoke.wav');
 
@@ -57,6 +62,8 @@ const sameOriginHeaders = {
 let failed = 0;
 let skipped = 0;
 let signedPlaybackUrl = '';
+let previewRequestsFromScript = 0;
+let browserPreviewRequests = { total: 0, cached: 0 };
 const deployWaitMs = (() => {
   const raw = Number(process.env.HOSTED_SMOKE_DEPLOY_WAIT_MS);
   return Number.isFinite(raw) && raw >= 0 ? raw : 30_000;
@@ -83,6 +90,8 @@ async function check(name, fn) {
 }
 
 function fetchWithTimeout(url, options = {}, timeoutMs = 20_000) {
+  const target = String(url);
+  if (target === baseUrl || target.startsWith(`${baseUrl}/`)) previewRequestsFromScript += 1;
   return fetch(url, {
     ...options,
     headers: { ...(options.headers || {}) },
@@ -350,6 +359,70 @@ async function checkHlsProxy() {
   });
 }
 
+async function checkByteRangeHls() {
+  await check('live relay fetches HLS byte-range streams', async () => {
+    const { status, payload } = await startLive({
+      url: byteRangeUrl,
+      autoClip: false,
+      windowSeconds: 15,
+    });
+    assert(status === 200, `byte-range start returned ${status}: ${payload.error || 'no body'}`);
+    assert(
+      typeof payload.playbackUrl === 'string' && payload.playbackUrl.startsWith('/api/live/hls?'),
+      'byte-range start has no signed relay path',
+    );
+    const pull = await fetchWithTimeout(
+      `${baseUrl}/api/live/hls`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=UTF-8', ...sameOriginHeaders },
+        body: JSON.stringify({ playlist: payload.playbackUrl, have: [], limit: 2 }),
+      },
+      60_000,
+    );
+    assert(pull.status === 200, `byte-range pull returned ${pull.status}`);
+    const bytes = new Uint8Array(await pull.arrayBuffer());
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    assert(
+      bytes.byteLength >= 8 &&
+        bytes[0] === 0x43 &&
+        bytes[1] === 0x4c &&
+        bytes[2] === 0x42 &&
+        bytes[3] === 0x32,
+      'byte-range pull response is not valid',
+    );
+    const headerLength = view.getUint32(4, false);
+    assert(
+      headerLength > 0 && 8 + headerLength <= bytes.byteLength,
+      'byte-range pull response header is invalid',
+    );
+    let header;
+    try {
+      header = JSON.parse(new TextDecoder().decode(bytes.subarray(8, 8 + headerLength)));
+    } catch {
+      throw new Error('byte-range pull response header is not JSON');
+    }
+    assert(typeof header.playlist === 'string', 'byte-range pull has no playlist');
+    assert(header.playlist.includes('range='), 'byte-range playlist links are missing ranges');
+    const keys = Array.isArray(header.keys) ? header.keys : [];
+    assert(keys.length >= 2, `expected an init segment and a media segment, got ${keys.length} files`);
+    let offset = 8 + headerLength;
+    const sizes = [];
+    for (let index = 0; index < keys.length; index += 1) {
+      assert(offset + 5 <= bytes.byteLength, 'byte-range pull response is truncated');
+      const failed = bytes[offset];
+      const length = view.getUint32(offset + 1, false);
+      offset += 5;
+      assert(offset + length <= bytes.byteLength, 'byte-range pull response file is truncated');
+      assert(failed === 0 && length > 0, `byte-range pull file ${index + 1} failed`);
+      sizes.push(length);
+      offset += length;
+    }
+    assert(offset === bytes.byteLength, 'byte-range pull response has trailing bytes');
+    return `${keys.length} files: ${sizes.join(', ')} bytes`;
+  });
+}
+
 async function checkHostedBrowser() {
   await check('deployed preview page runs live auto-clip in a browser', async () => {
     return checkHostedBrowserPage({
@@ -357,6 +430,9 @@ async function checkHostedBrowser() {
       buildId,
       liveUrl,
       twitchChannel: liveTwitch,
+      onPreviewRequests: (counts) => {
+        browserPreviewRequests = counts;
+      },
     });
   });
 }
@@ -461,11 +537,18 @@ await checkHealth();
 await checkPageAndAssets();
 await checkLiveStart();
 await checkHlsProxy();
+await checkByteRangeHls();
 await checkTranscriptionSpeech();
 await checkHostedBrowser();
 await checkTranscriptionRateLimit();
 await checkHostedGuards();
+const previewRequestTotal = previewRequestsFromScript + browserPreviewRequests.total;
+const previewNetworkRequests =
+  previewRequestsFromScript + (browserPreviewRequests.total - browserPreviewRequests.cached);
 console.log('');
+console.log(
+  `Preview requests: ${previewRequestTotal} total (${previewRequestsFromScript} from the smoke script, ${browserPreviewRequests.total} from the browser; ${browserPreviewRequests.cached} browser cache hits, ${previewNetworkRequests} sent to the preview)`,
+);
 
 if (failed > 0) {
   console.error(`FAIL: ${failed} hosted smoke check${failed === 1 ? '' : 's'} failed.`);

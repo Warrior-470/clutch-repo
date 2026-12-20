@@ -60,6 +60,25 @@ export function useClipPlayback({
     if (layout !== 'blur') bgVideoRef.current?.pause();
   }, [layout]);
 
+  // Stop the preview player and any result video when the tab is hidden.
+  useEffect(() => {
+    const pauseAll = () => {
+      videoRef.current?.pause();
+      bgVideoRef.current?.pause();
+      for (const video of document.querySelectorAll('video')) video.pause();
+      setIsPlaying(false);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') pauseAll();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', pauseAll);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', pauseAll);
+    };
+  }, []);
+
   const syncVideos = useCallback(
     (tolerance: number) => {
       const target = clampNumber(absTimeRef.current, 0, Math.max(0, source.duration - 0.03));

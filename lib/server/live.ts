@@ -42,6 +42,7 @@ const TWITCH_REFRESH_MIN_DELAY_MS = 20_000;
 const TWITCH_DEFAULT_TOKEN_MS = 10 * 60 * 1000;
 const TWITCH_STALL_MS = 25_000;
 const TWITCH_DROP_BACKOFF_MS = [2_000, 4_000, 6_000, 8_000, 10_000, 15_000];
+const TWITCH_LOOKUP_MAX_RETRIES = 5;
 
 interface LiveAutoState {
   enabled: boolean;
@@ -486,6 +487,16 @@ async function refreshTwitchSession(
         session.reconnecting = false;
         session.status = 'ended';
         session.error = undefined;
+        return;
+      }
+      if (session.reconnectAttempts >= TWITCH_LOOKUP_MAX_RETRIES) {
+        clearTwitchTimers(session);
+        session.reconnecting = false;
+        session.status = 'error';
+        session.error =
+          error instanceof TwitchError && error.message
+            ? error.message
+            : "Twitch playback lookup failed. Paste the stream's HLS link in the Stream URL tab instead.";
         return;
       }
       scheduleTwitchReconnect(session);

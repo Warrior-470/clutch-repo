@@ -159,14 +159,65 @@ export const demoMoments: Moment[] = [
   },
 ];
 
+export const DEMO_VIDEO_URL = '/demo/stream.mp4';
+export const DEMO_POSTER = '/demo/poster.jpg';
+
+const DEMO_VIDEO_CACHE = 'clutch-demo-video-v1';
+let demoVideoBlobUrl: Promise<string> | null = null;
+
+async function readCachedDemoVideo(): Promise<Blob | null> {
+  if (typeof caches === 'undefined') return null;
+  try {
+    const cache = await caches.open(DEMO_VIDEO_CACHE);
+    const cached = await cache.match(new URL(DEMO_VIDEO_URL, window.location.href).href);
+    return cached ? await cached.blob() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function storeDemoVideo(blob: Blob): Promise<void> {
+  if (typeof caches === 'undefined') return;
+  try {
+    const cache = await caches.open(DEMO_VIDEO_CACHE);
+    await cache.put(
+      new URL(DEMO_VIDEO_URL, window.location.href).href,
+      new Response(blob, { headers: { 'Content-Type': 'video/mp4' } }),
+    );
+  } catch {
+    // Cache Storage can be blocked or full; the next load fetches the file again.
+  }
+}
+
+/**
+ * Loads the demo video through Cache Storage. The hosted preview answers media
+ * byte-range requests with a full 200 response, so Chromium does not store the
+ * file for video elements. A normal fetch stores it for repeat page loads.
+ */
+export function loadDemoVideoUrl(): Promise<string> {
+  if (!demoVideoBlobUrl) {
+    demoVideoBlobUrl = (async () => {
+      const cached = await readCachedDemoVideo();
+      if (cached) return URL.createObjectURL(cached);
+      const response = await fetch(DEMO_VIDEO_URL);
+      if (!response.ok) throw new Error(`Demo video returned ${response.status}.`);
+      const blob = await response.blob();
+      await storeDemoVideo(blob);
+      return URL.createObjectURL(blob);
+    })().catch((error: unknown) => {
+      demoVideoBlobUrl = null;
+      throw error;
+    });
+  }
+  return demoVideoBlobUrl;
+}
+
 export const demoSource: StreamSource = {
   kind: 'demo',
   title: 'Ranked grind',
   duration: DEMO_DURATION,
-  videoUrl: '/demo/stream.mp4',
+  videoUrl: DEMO_VIDEO_URL,
   transcript: true,
   evenSplit: false,
   energy: DEMO_ENERGY,
 };
-
-export const DEMO_POSTER = '/demo/poster.jpg';
