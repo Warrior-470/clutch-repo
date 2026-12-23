@@ -50,8 +50,10 @@ const {
   getConfiguredPublishProviders,
   hasPublishProviderScopes,
   hasYouTubeScopes,
+  PublishUploadError,
   refreshPublishProviderToken,
   uploadTikTokVideo,
+  uploadYouTubeVideo,
   YouTubeUploadError,
   YOUTUBE_OAUTH_SCOPES,
   TIKTOK_OAUTH_SCOPES,
@@ -147,36 +149,61 @@ test('OAuth state cookie is signed, bound to time, and keeps redirects local', a
   assert.equal(normalizePublishReturnTo(null), '/');
 });
 
-test('Publish turns on only on a configured hosted runtime', () => {
+test('Publish turns on only on a configured hosted runtime with Basic Auth', () => {
   const fakeDb = { prepare() { throw new Error('not called'); } };
   const fakeFiles = { put: async () => {}, delete: async () => {} };
+  const auth = {
+    CLUTCH_ACCESS_PASSWORD: 'test-access-password',
+    CLUTCH_REQUIRE_AUTH: '1',
+  };
   const providers = {
     PUBLISH_YOUTUBE_CLIENT_ID: 'client-id',
     PUBLISH_YOUTUBE_CLIENT_SECRET: 'client-secret',
   };
 
   const missingBindings = resolvePublishSettings(
-    { ...providers, PUBLISH_TOKEN_KEY: validKey },
+    { ...auth, ...providers, PUBLISH_TOKEN_KEY: validKey },
     { db: fakeDb, files: null },
   );
   assert.equal(missingBindings.enabled, false);
   assert.equal(missingBindings.reason, 'config');
 
   const badKey = resolvePublishSettings(
-    { ...providers, PUBLISH_TOKEN_KEY: 'bad-key' },
+    { ...auth, ...providers, PUBLISH_TOKEN_KEY: 'bad-key' },
     { db: fakeDb, files: fakeFiles },
   );
   assert.equal(badKey.enabled, false);
 
   const missingProvider = resolvePublishSettings(
-    { PUBLISH_TOKEN_KEY: validKey },
+    { ...auth, PUBLISH_TOKEN_KEY: validKey },
     { db: fakeDb, files: fakeFiles },
   );
   assert.equal(missingProvider.enabled, false);
   assert.deepEqual(getConfiguredPublishProviders({}), []);
 
+  const noAuth = resolvePublishSettings(
+    { ...providers, PUBLISH_TOKEN_KEY: validKey },
+    { db: fakeDb, files: fakeFiles },
+  );
+  assert.equal(noAuth.enabled, false);
+  assert.equal(noAuth.reason, 'auth');
+
+  const passwordOnly = resolvePublishSettings(
+    { ...providers, PUBLISH_TOKEN_KEY: validKey, CLUTCH_ACCESS_PASSWORD: 'test-access-password' },
+    { db: fakeDb, files: fakeFiles },
+  );
+  assert.equal(passwordOnly.enabled, false);
+  assert.equal(passwordOnly.reason, 'auth');
+
+  const flagOnly = resolvePublishSettings(
+    { ...providers, PUBLISH_TOKEN_KEY: validKey, CLUTCH_REQUIRE_AUTH: '1' },
+    { db: fakeDb, files: fakeFiles },
+  );
+  assert.equal(flagOnly.enabled, false);
+  assert.equal(flagOnly.reason, 'auth');
+
   const killed = resolvePublishSettings(
-    { ...providers, PUBLISH_TOKEN_KEY: validKey, PUBLISH_ENABLED: '0' },
+    { ...auth, ...providers, PUBLISH_TOKEN_KEY: validKey, PUBLISH_ENABLED: '0' },
     { db: fakeDb, files: fakeFiles },
   );
   assert.equal(killed.enabled, false);
@@ -184,6 +211,7 @@ test('Publish turns on only on a configured hosted runtime', () => {
 
   const enabled = resolvePublishSettings(
     {
+      ...auth,
       ...providers,
       PUBLISH_TOKEN_KEY: validKey,
       PUBLISH_REDIRECT_BASE: 'https://clutch.example',
@@ -688,6 +716,93 @@ test('TikTok uploads stay private by default and accept a public caption', async
   assert.equal(initBodies[1].post_info.title, 'Public caption');
   assert.equal(initBodies[1].post_info.privacy_level, 'PUBLIC_TO_EVERYONE');
   assert.equal(initBodies[2].post_info.title.length, 2200);
+});
+
+test('lost upload responses keep the claim so a retry cannot post twice', async () => {
+  const makeBody = () =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(1024));
+        controller.close();
+      },
+    });
+  const kept = (pattern) => (error) =>
+    error instanceof PublishUploadError &&
+    error.keepClaim === true &&
+    pattern.test(error.message);
+
+  await assert.rejects(
+    () =>
+      uploadYouTubeVideo({
+        sessionUrl:
+          'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&upload_id=lost',
+        accessToken: 'ya29.token',
+        mimeType: 'video/mp4',
+        sizeBytes: 1024,
+        body: makeBody(),
+        fetcher: async () => {
+          throw new TypeError('fetch failed');
+        },
+      }),
+    kept(/check youtube/i),
+  );
+
+  await assert.rejects(
+    () =>
+      uploadYouTubeVideo({
+        sessionUrl:
+          'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&upload_id=lost',
+        accessToken: 'ya29.token',
+        mimeType: 'video/mp4',
+        sizeBytes: 1024,
+        body: makeBody(),
+        fetcher: async () => Response.json({ error: { code: 500 } }, { status: 500 }),
+      }),
+    kept(/check youtube/i),
+  );
+
+  await assert.rejects(
+    () =>
+      uploadYouTubeVideo({
+        sessionUrl:
+          'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&upload_id=lost',
+        accessToken: 'ya29.token',
+        mimeType: 'video/mp4',
+        sizeBytes: 1024,
+        body: makeBody(),
+        fetcher: async () => Response.json({ error: { code: 400 } }, { status: 400 }),
+      }),
+    (error) => error instanceof PublishUploadError && error.keepClaim === false,
+  );
+
+  const tiktokLost = async (input) => {
+    const url = String(input);
+    if (url === 'https://open.tiktokapis.com/v2/post/publish/video/init/') {
+      return Response.json({
+        data: {
+          publish_id: 'tt_publish_lost',
+          upload_url: 'https://open-upload.tiktokapis.com/video/?upload_id=1&upload_token=x',
+        },
+        error: { code: 'ok', message: '' },
+      });
+    }
+    if (url.startsWith('https://open-upload.tiktokapis.com/video/')) {
+      throw new TypeError('fetch failed');
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+  await assert.rejects(
+    () =>
+      uploadTikTokVideo({
+        accessToken: 'tt-access',
+        title: 'Lost clip',
+        mimeType: 'video/mp4',
+        sizeBytes: 1024,
+        body: makeBody(),
+        fetcher: tiktokLost,
+      }),
+    kept(/check tiktok/i),
+  );
 });
 
 test('post details apply safe defaults and reject unsupported privacy', () => {

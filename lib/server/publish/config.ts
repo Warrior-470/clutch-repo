@@ -17,9 +17,11 @@ export interface PublishSettingsValues extends PublishProviderValues {
   PUBLISH_ENABLED?: string;
   PUBLISH_TOKEN_KEY?: string;
   PUBLISH_REDIRECT_BASE?: string;
+  CLUTCH_ACCESS_PASSWORD?: string;
+  CLUTCH_REQUIRE_AUTH?: string;
 }
 
-export type PublishUnavailableReason = 'local' | 'disabled' | 'config';
+export type PublishUnavailableReason = 'local' | 'disabled' | 'auth' | 'config';
 
 export interface PublishRuntime {
   enabled: boolean;
@@ -54,10 +56,14 @@ export function resolvePublishSettings(
   const tokenKey = rawKey && isValidPublishKey(rawKey) ? rawKey : null;
   const providers = getConfiguredPublishProviders(values);
   const redirectBase = values.PUBLISH_REDIRECT_BASE?.trim() || null;
-  const enabled = !killed && Boolean(db && files && tokenKey && providers.length > 0);
+  const requireAuthFlag = (values.CLUTCH_REQUIRE_AUTH ?? '').trim().toLowerCase();
+  const requireAuth = requireAuthFlag === '1' || requireAuthFlag === 'true';
+  const authReady = requireAuth && Boolean(values.CLUTCH_ACCESS_PASSWORD?.trim());
+  const configured = Boolean(db && files && tokenKey && providers.length > 0);
+  const enabled = !killed && configured && authReady;
   return {
     enabled,
-    reason: enabled ? null : killed ? 'disabled' : 'config',
+    reason: enabled ? null : killed ? 'disabled' : configured ? 'auth' : 'config',
     db,
     files,
     tokenKey,
@@ -99,6 +105,8 @@ export async function getPublishRuntime(): Promise<PublishRuntime> {
         PUBLISH_ENABLED: readEnvValue(env, 'PUBLISH_ENABLED'),
         PUBLISH_TOKEN_KEY: readEnvValue(env, 'PUBLISH_TOKEN_KEY'),
         PUBLISH_REDIRECT_BASE: readEnvValue(env, 'PUBLISH_REDIRECT_BASE'),
+        CLUTCH_ACCESS_PASSWORD: readEnvValue(env, 'CLUTCH_ACCESS_PASSWORD'),
+        CLUTCH_REQUIRE_AUTH: readEnvValue(env, 'CLUTCH_REQUIRE_AUTH'),
         PUBLISH_YOUTUBE_CLIENT_ID: readEnvValue(env, 'PUBLISH_YOUTUBE_CLIENT_ID'),
         PUBLISH_YOUTUBE_CLIENT_SECRET: readEnvValue(env, 'PUBLISH_YOUTUBE_CLIENT_SECRET'),
         PUBLISH_TIKTOK_CLIENT_KEY: readEnvValue(env, 'PUBLISH_TIKTOK_CLIENT_KEY'),
@@ -137,7 +145,9 @@ export function publishUnavailableResponse(runtime: PublishRuntime): Response {
       ? 'Publishing is only available in the hosted app.'
       : runtime.reason === 'disabled'
         ? 'Publishing is turned off on this host.'
-        : 'Publishing is not set up on this host yet.';
+        : runtime.reason === 'auth'
+          ? 'Publishing needs sign-in on this host before it can be used.'
+          : 'Publishing is not set up on this host yet.';
   return Response.json(
     { error: message },
     {

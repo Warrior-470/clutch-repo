@@ -1,19 +1,21 @@
 /**
  * Hosted Publish smoke test preflight.
  *
- * Checks GET /api/publish/status on the hosted app and lists the configured
- * providers. It also checks the shell for Publish host setting names and warns
- * when values are missing or incomplete. Values and credentials are never
- * printed.
+ * Publish requires Basic Auth on the host. The script first checks that
+ * GET /api/publish/status returns 401 without credentials, then calls the
+ * same endpoint with Basic Auth, lists the configured providers, and checks
+ * the shell for host setting names. It warns when values are missing or
+ * incomplete. Values and credentials are never printed.
  *
  * Run:
- *   CLUTCH_HOSTED_URL=https://<host> npm run smoke:publish:preflight
- *   npm run smoke:publish:preflight -- https://<host>
+ *   CLUTCH_ACCESS_PASSWORD=... CLUTCH_HOSTED_URL=https://<host> npm run smoke:publish:preflight
+ *   CLUTCH_ACCESS_PASSWORD=... npm run smoke:publish:preflight -- https://<host>
  *
  * Env:
  *   CLUTCH_HOSTED_URL         default https://clutch-9s2bbi-preview.freebuff.site
- *   CLUTCH_ACCESS_USER        optional Basic Auth user (default: clutch)
- *   CLUTCH_ACCESS_PASSWORD    optional Basic Auth password
+ *   CLUTCH_ACCESS_USER        Basic Auth user (default: clutch)
+ *   CLUTCH_ACCESS_PASSWORD    required Basic Auth password
+ *   CLUTCH_REQUIRE_AUTH       set to 1 in this shell to match the host (checked as a warning)
  *   PUBLISH_*                 optional host settings to check in this shell
  */
 const DEFAULT_HOSTED_URL = 'https://clutch-9s2bbi-preview.freebuff.site';
@@ -96,8 +98,9 @@ function parseBaseUrl(raw) {
   };
 }
 
-function authHeaders() {
+function authHeaders(authenticated) {
   const headers = { Accept: 'application/json' };
+  if (!authenticated) return headers;
   const password = process.env.CLUTCH_ACCESS_PASSWORD;
   if (password) {
     const user = process.env.CLUTCH_ACCESS_USER?.trim() || 'clutch';
@@ -106,12 +109,12 @@ function authHeaders() {
   return headers;
 }
 
-async function fetchStatus(baseUrl) {
+async function fetchStatus(baseUrl, authenticated = true) {
   let response;
   try {
     response = await fetch(`${baseUrl}/api/publish/status`, {
       cache: 'no-store',
-      headers: authHeaders(),
+      headers: authHeaders(authenticated),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
   } catch (error) {
@@ -156,6 +159,12 @@ function parseStatus(payload) {
 
 function checkLocalHostSettings(hostStatus) {
   const warnings = [];
+  const requireAuth = (process.env.CLUTCH_REQUIRE_AUTH ?? '').trim().toLowerCase();
+  if (requireAuth !== '1' && requireAuth !== 'true') {
+    warnings.push(
+      'CLUTCH_REQUIRE_AUTH is not set to 1 here. Set CLUTCH_ACCESS_PASSWORD and CLUTCH_REQUIRE_AUTH=1 on the host. Publish stays off without Basic Auth.',
+    );
+  }
   const tokenKey = process.env.PUBLISH_TOKEN_KEY?.trim();
   if (!tokenKey) {
     warnings.push('PUBLISH_TOKEN_KEY is not set here. The host needs a valid 32-byte base64 key.');
@@ -211,10 +220,11 @@ function checkLocalHostSettings(hostStatus) {
 }
 
 function printUsage() {
-  console.log('Usage: CLUTCH_HOSTED_URL=https://<host> npm run smoke:publish:preflight');
-  console.log('   or: npm run smoke:publish:preflight -- https://<host>');
+  console.log('Usage: CLUTCH_ACCESS_PASSWORD=... CLUTCH_HOSTED_URL=https://<host> npm run smoke:publish:preflight');
+  console.log('   or: CLUTCH_ACCESS_PASSWORD=... npm run smoke:publish:preflight -- https://<host>');
   console.log('');
-  console.log('Optional env: CLUTCH_ACCESS_USER, CLUTCH_ACCESS_PASSWORD for Basic Auth.');
+  console.log('Required env: CLUTCH_ACCESS_PASSWORD for Basic Auth (the host must require auth).');
+  console.log('Optional env: CLUTCH_ACCESS_USER (default: clutch), CLUTCH_REQUIRE_AUTH=1 to match the host.');
   console.log('Optional: export PUBLISH_* host settings to check names and pairs in this shell.');
   console.log('Values are never printed.');
 }
@@ -240,13 +250,32 @@ async function main() {
     warnings.push('This host uses http://. Hosted Publish OAuth needs HTTPS for secure cookies.');
   }
 
+  if (!process.env.CLUTCH_ACCESS_PASSWORD?.trim()) {
+    throw new Error(
+      'CLUTCH_ACCESS_PASSWORD is required. Publish only runs when the host requires Basic Auth. Set CLUTCH_ACCESS_USER too if the host uses another user name.',
+    );
+  }
+
   console.log(`Hosted Publish preflight: ${baseUrl}`);
+  const unauthenticated = await fetchStatus(baseUrl, false);
+  console.log(`Auth check: HTTP ${unauthenticated.status} without credentials`);
+  if (unauthenticated.status !== 401) {
+    if (unauthenticated.status === 200) {
+      throw new Error(
+        'Host did not require Basic Auth. Set CLUTCH_ACCESS_PASSWORD and CLUTCH_REQUIRE_AUTH=1 on the host before adding Publish secrets.',
+      );
+    }
+    throw new Error(
+      `Expected HTTP 401 without credentials, got HTTP ${unauthenticated.status}. Check the host auth settings.`,
+    );
+  }
+
   const response = await fetchStatus(baseUrl);
   console.log(`Status endpoint: HTTP ${response.status}`);
 
   if (response.status === 401) {
     throw new Error(
-      'Host returned 401. Set CLUTCH_ACCESS_USER and CLUTCH_ACCESS_PASSWORD for Basic Auth.',
+      'Host returned 401 with these credentials. Check CLUTCH_ACCESS_USER and CLUTCH_ACCESS_PASSWORD here, and check that Basic Auth is set on the host.',
     );
   }
   if (!response.ok) {
@@ -290,7 +319,7 @@ async function main() {
     console.error('');
     console.error('FAIL  Publish is not enabled on this host.');
     console.error(
-      '      Check DB and FILES bindings, PUBLISH_TOKEN_KEY, PUBLISH_ENABLED, and at least one complete provider pair.',
+      '      Check DB and FILES bindings, Basic Auth (CLUTCH_ACCESS_PASSWORD and CLUTCH_REQUIRE_AUTH=1), PUBLISH_TOKEN_KEY, PUBLISH_ENABLED, and at least one complete provider pair.',
     );
     failed = true;
   } else if (hostStatus.providers.length === 0) {

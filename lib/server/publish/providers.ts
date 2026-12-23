@@ -349,8 +349,8 @@ export class PublishUploadError extends Error {
 }
 
 export class YouTubeUploadError extends PublishUploadError {
-  constructor(message: string, status: number) {
-    super(message, status);
+  constructor(message: string, status: number, keepClaim = false) {
+    super(message, status, keepClaim);
     this.name = 'YouTubeUploadError';
   }
 }
@@ -651,18 +651,33 @@ export async function uploadYouTubeVideo({
       body,
     });
   } catch {
-    throw new YouTubeUploadError('Could not reach YouTube to upload the clip. Try again.', 502);
+    throw new YouTubeUploadError(
+      'Could not reach YouTube to upload the clip. Check YouTube before trying again.',
+      502,
+      true,
+    );
   }
   if (response.status === 401) {
     throw youtubeUnauthorizedUploadError();
   }
   if (!response.ok) {
-    throw new YouTubeUploadError('YouTube did not accept the clip upload. Try again.', 502);
+    const uncertain = response.status >= 500 || response.status === 408;
+    throw new YouTubeUploadError(
+      uncertain
+        ? 'YouTube did not accept the clip upload. Check YouTube before trying again.'
+        : 'YouTube did not accept the clip upload. Try again.',
+      502,
+      uncertain,
+    );
   }
   const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
   const videoId = typeof data?.id === 'string' ? data.id.trim() : '';
   if (!videoId) {
-    throw new YouTubeUploadError('YouTube did not return the posted video. Try again.', 502);
+    throw new YouTubeUploadError(
+      'YouTube did not return the posted video. Check YouTube before trying again.',
+      502,
+      true,
+    );
   }
   return { videoId };
 }
@@ -1256,10 +1271,21 @@ export async function uploadTikTokVideo({
         body: chunk,
       });
     } catch {
-      throw new PublishUploadError('Could not reach TikTok to upload the clip. Try again.', 502);
+      throw new PublishUploadError(
+        'Could not reach TikTok to upload the clip. Check TikTok before trying again.',
+        502,
+        true,
+      );
     }
     if (!chunkResponse.ok) {
-      throw new PublishUploadError('TikTok did not accept the clip upload. Try again.', 502);
+      const uncertain = chunkResponse.status >= 500 || chunkResponse.status === 408;
+      throw new PublishUploadError(
+        uncertain
+          ? 'TikTok did not accept the clip upload. Check TikTok before trying again.'
+          : 'TikTok did not accept the clip upload. Try again.',
+        502,
+        uncertain,
+      );
     }
     offset += chunk.byteLength;
   }

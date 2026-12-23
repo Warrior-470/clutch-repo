@@ -95,6 +95,8 @@ function setHostedEnv(db, files = createFakeFiles()) {
   globalThis.__publishTestEnv = {
     DB: db,
     FILES: files,
+    CLUTCH_ACCESS_PASSWORD: 'test-access-password',
+    CLUTCH_REQUIRE_AUTH: '1',
     PUBLISH_TOKEN_KEY: tokenKey,
     PUBLISH_REDIRECT_BASE: 'https://clutch.example',
     PUBLISH_YOUTUBE_CLIENT_ID: 'test-client-id',
@@ -263,6 +265,22 @@ async function seedConnectedAccount(
     now: Date.now(),
   });
 }
+
+test('Publish stays off when host Basic Auth is not configured', async () => {
+  const db = createFakeDb();
+  await seedConnectedAccount(db);
+  setHostedEnv(db);
+  delete globalThis.__publishTestEnv.CLUTCH_ACCESS_PASSWORD;
+  const noPassword = await listAccounts();
+  assert.equal(noPassword.status, 503);
+  assert.match((await noPassword.json()).error, /needs sign-in/i);
+
+  setHostedEnv(db);
+  delete globalThis.__publishTestEnv.CLUTCH_REQUIRE_AUTH;
+  const noRequireAuth = await listAccounts();
+  assert.equal(noRequireAuth.status, 503);
+  assert.match((await noRequireAuth.json()).error, /needs sign-in/i);
+});
 
 test('accounts endpoint never returns token ciphertext', async () => {
   const db = createFakeDb();
@@ -841,6 +859,50 @@ test('a failed upload releases the post claim so the clip can be retried', async
   assert.equal(google.sessions.length, 1);
   assert.equal(google.uploads.length, 1);
   assert.equal(db.all('SELECT * FROM publish_posts')[0].provider_video_id, 'YT_RETRY');
+});
+
+test('a YouTube upload network failure keeps the claim and blocks a duplicate post', async () => {
+  const db = createFakeDb();
+  const files = createFakeFiles();
+  const clip = await uploadTestClip(db, files, new Uint8Array(256).fill(2));
+  let uploads = 0;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init.method ?? 'GET').toUpperCase();
+    if (url === YOUTUBE_SESSION_URL && method === 'POST') {
+      return new Response(null, { status: 200, headers: { location: YOUTUBE_UPLOAD_URL } });
+    }
+    if (url === YOUTUBE_UPLOAD_URL && method === 'PUT') {
+      uploads += 1;
+      await readStreamBytes(init.body);
+      throw new TypeError('fetch failed');
+    }
+    throw new Error(`Unexpected fetch: ${url} ${method}`);
+  };
+
+  const failed = await runPost(clip.id);
+  assert.equal(failed.status, 502);
+  assert.match((await failed.json()).error, /check youtube/i);
+  assert.equal(uploads, 1);
+  let posts = db.all('SELECT * FROM publish_posts');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].upload_state, 'uploading');
+  assert.equal(posts[0].provider_video_id, '');
+  const history = db.all('SELECT * FROM publish_history');
+  assert.equal(history.length, 1);
+  assert.equal(history[0].upload_state, 'uploading');
+  assert.match(history[0].error, /check youtube/i);
+
+  const google = stubYouTubePostFetch({ videoId: 'YT_DUPLICATE' });
+  const retry = await runPost(clip.id);
+  assert.equal(retry.status, 409);
+  assert.match((await retry.json()).error, /already posted or is being posted/i);
+  assert.equal(google.sessions.length, 0);
+  assert.equal(google.uploads.length, 0);
+  assert.equal(uploads, 1);
+  posts = db.all('SELECT * FROM publish_posts');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].upload_state, 'uploading');
 });
 
 test('posting a clip whose hosted file is missing releases the post claim', async () => {

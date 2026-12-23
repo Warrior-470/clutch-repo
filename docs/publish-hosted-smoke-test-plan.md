@@ -40,22 +40,27 @@ The Clutch preview site is `https://clutch-9s2bbi-preview.freebuff.site`. It
 already has `DB` and `FILES`. Do not put secrets in chat, tickets, logs, or this
 document.
 
-1. **Add the token key.** In Freebuff, open **Sites**, select **Clutch**, switch
-to the **Preview** environment, and add `PUBLISH_TOKEN_KEY` in **Secrets**.
+1. **Turn on Basic Auth.** In Freebuff, open **Sites**, select **Clutch**, switch
+to the **Preview** environment, and add `CLUTCH_ACCESS_PASSWORD` and
+`CLUTCH_REQUIRE_AUTH=1` in **Secrets**. Add `CLUTCH_ACCESS_USER` only if you
+want a user name other than `clutch`. Publish stays off without Basic Auth.
+2. **Add the token key.** In the same **Secrets** list, add `PUBLISH_TOKEN_KEY`.
 Use a valid 32-byte base64 key. Generate one with
 `openssl rand -base64 32`. Keep it stable during the run.
-2. **Check the switch.** Leave `PUBLISH_ENABLED` unset, or set it to `1`. Do
+3. **Check the switch.** Leave `PUBLISH_ENABLED` unset, or set it to `1`. Do
 not set it to `0`, `false`, `off`, or `no`. Set
 `PUBLISH_REDIRECT_BASE=https://clutch-9s2bbi-preview.freebuff.site` only if the
 callback origin differs from the preview origin.
-3. **Add one provider.** In the same **Secrets** list, add both host settings
+4. **Add one provider.** In the same **Secrets** list, add both host settings
 for at least one provider. Add the exact callback URL to that provider's app
 too.
-4. **Prepare a test account.** Add the account to test users, a sandbox, or an
+5. **Prepare a test account.** Add the account to test users, a sandbox, or an
 app tester role when the provider console requires it.
-5. **Rerun preflight.** Run
+6. **Rerun preflight.** Set `CLUTCH_ACCESS_USER` (optional) and
+`CLUTCH_ACCESS_PASSWORD` in your shell, then run
 `npm run smoke:publish:preflight -- https://clutch-9s2bbi-preview.freebuff.site`.
-Check that it reports `Publish enabled: yes` and lists the provider.
+Check that the script reports HTTP 401 without credentials,
+`Publish enabled: yes`, and lists the provider.
 
 ### Preview callback URLs and provider needs
 
@@ -76,13 +81,18 @@ Set these values in the hosting dashboard or Worker secret store:
 
 | Setting | Value |
 | --- | --- |
+| `CLUTCH_ACCESS_PASSWORD` | Required. Basic Auth password for the host. |
+| `CLUTCH_REQUIRE_AUTH` | `1` or `true`. Keeps the host locked when the password is missing. |
+| `CLUTCH_ACCESS_USER` | Optional Basic Auth user. Default `clutch`. |
 | `PUBLISH_TOKEN_KEY` | 32 random bytes, base64. Generate with `openssl rand -base64 32`. Keep it stable during the run. |
 | `PUBLISH_ENABLED` | Unset, `1`, or `true`. Do not set `0`, `false`, `off`, or `no`. |
 | `PUBLISH_REDIRECT_BASE` | Public HTTPS origin, for example `https://clutch.example.com`. Set this when the callback origin differs from the request origin. |
 | Provider credentials | Both values for each provider you test. See the provider table below. |
 
-Publish is enabled only when `DB`, `FILES`, a valid `PUBLISH_TOKEN_KEY`, and at
-least one complete provider credential pair are present.
+Publish is enabled only when `DB`, `FILES`, Basic Auth
+(`CLUTCH_ACCESS_PASSWORD` and `CLUTCH_REQUIRE_AUTH=1`), a valid
+`PUBLISH_TOKEN_KEY`, and at least one complete provider credential pair are
+present. Basic Auth also protects the hosted app and Publish routes.
 
 The app creates or migrates the `publish_*` tables in D1 on the first Publish
 request. Check the Worker logs for schema errors after the first check.
@@ -107,21 +117,22 @@ code sends.
 
 ### 1. Pre-flight
 
-1. Run the preflight script from the repo:
+1. Set `CLUTCH_ACCESS_USER` (or use the default `clutch`) and
+   `CLUTCH_ACCESS_PASSWORD` in your shell. Basic Auth is required. Run the
+   preflight script from the repo:
 
    ```sh
    CLUTCH_HOSTED_URL=https://<host> npm run smoke:publish:preflight
    ```
 
-   If Basic Auth is enabled on the host, set `CLUTCH_ACCESS_USER` and
-   `CLUTCH_ACCESS_PASSWORD` too. The script calls `GET /api/publish/status`,
-   lists the configured providers, and warns about missing or incomplete
-   `PUBLISH_*` setting names in your shell. It never prints values. It exits
-   with an error when Publish is off or no provider is ready. Export the host
-   settings in your shell if you want the script to check the token key shape
-   and complete provider pairs.
-2. Open the hosted app in a fresh browser profile. Sign in to the app if Basic
-   Auth is enabled.
+   The script first checks that `GET /api/publish/status` returns 401 without
+   credentials. Then it calls the same endpoint with Basic Auth, lists the
+   configured providers, and warns about missing or incomplete `PUBLISH_*`
+   setting names in your shell. It never prints values. It exits with an error
+   when the host does not require Basic Auth, when Publish is off, or when no
+   provider is ready. Export the host settings in your shell if you want the
+   script to check the token key shape and complete provider pairs.
+2. Open the hosted app in a fresh browser profile. Sign in with Basic Auth.
 3. Check that the Publish panel is visible only after a clip export. Confirm the
    title and controls load without console errors.
 4. Open the Worker logs and confirm no token, secret, or authorization code is
