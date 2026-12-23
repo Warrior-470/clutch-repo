@@ -9,9 +9,11 @@ import {
 } from '@/lib/server/publish/config';
 import { getPublishAccountForUpload, insertPublishClip } from '@/lib/server/publish/store';
 import {
+  PUBLISH_CLIP_SIGNATURE_BYTES,
   cleanPublishClipFileName,
   cleanPublishClipTitle,
   isPublishRecordId,
+  matchesPublishClipSignature,
   normalizePublishClipMime,
   parsePublishClipAspectRatio,
   parsePublishClipDuration,
@@ -78,13 +80,28 @@ export async function POST(req: NextRequest) {
   const title = cleanPublishClipTitle(params.get('title'));
   const fileName = cleanPublishClipFileName(params.get('fileName'), mimeInfo.extension);
   const durationSeconds = parsePublishClipDuration(params.get('duration'));
+  if (durationSeconds === null) {
+    return publishJsonError(
+      'The clip duration is missing or out of range. Export a clip between 5 and 120 seconds and try again.',
+      400,
+    );
+  }
   const aspectRatio = parsePublishClipAspectRatio(params.get('aspectRatio'));
+  if (!aspectRatio) {
+    return publishJsonError(
+      'The clip shape is missing or not supported. Export the clip again and try again.',
+      400,
+    );
+  }
   const clipId = crypto.randomUUID();
   const createdAt = Date.now();
   const r2Key = `publish/clips/${PUBLISH_WORKSPACE_ID}/${clipId}.${mimeInfo.extension}`;
 
   let bytes = 0;
   let tooLarge = false;
+  let invalidType = false;
+  let signatureChecked = false;
+  let prefix = new Uint8Array(0);
   const limiter = req.body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
@@ -94,7 +111,33 @@ export async function POST(req: NextRequest) {
           controller.error(new Error('TOO_LARGE'));
           return;
         }
-        controller.enqueue(chunk);
+        if (signatureChecked) {
+          controller.enqueue(chunk);
+          return;
+        }
+        const next = new Uint8Array(prefix.byteLength + chunk.byteLength);
+        next.set(prefix);
+        next.set(chunk, prefix.byteLength);
+        prefix = next;
+        if (prefix.byteLength < PUBLISH_CLIP_SIGNATURE_BYTES) return;
+        signatureChecked = true;
+        if (!matchesPublishClipSignature(prefix, mimeInfo.mimeType)) {
+          invalidType = true;
+          controller.error(new Error('INVALID_TYPE'));
+          return;
+        }
+        controller.enqueue(prefix);
+        prefix = new Uint8Array(0);
+      },
+      flush(controller) {
+        if (tooLarge || invalidType || signatureChecked) return;
+        signatureChecked = true;
+        if (!matchesPublishClipSignature(prefix, mimeInfo.mimeType)) {
+          invalidType = true;
+          controller.error(new Error('INVALID_TYPE'));
+          return;
+        }
+        if (prefix.byteLength > 0) controller.enqueue(prefix);
       },
     }),
   );
@@ -106,6 +149,10 @@ export async function POST(req: NextRequest) {
   } catch (error) {
     if (tooLarge) return publishJsonError(TOO_LARGE_MESSAGE, 413);
     if (bytes === 0) return publishJsonError('The clip file is empty.', 400);
+    if (invalidType) {
+      await files.delete(r2Key).catch(() => {});
+      return publishJsonError('Upload an MP4 or WebM clip exported from Clutch.', 415);
+    }
     if (declaredBytes !== null && bytes !== declaredBytes) {
       return publishJsonError('The upload stopped before it finished. Try again.', 400);
     }

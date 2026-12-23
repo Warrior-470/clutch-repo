@@ -80,6 +80,9 @@ const { claimPublishPost, deletePublishAccount, upsertPublishAccount } = await i
   '../lib/server/publish/store.ts'
 );
 const { PUBLISH_MAX_CLIP_BYTES } = await import('../lib/publish.ts');
+const { PUBLISH_CLIP_SIGNATURE_BYTES } = await import(
+  '../lib/server/publish/validation.ts'
+);
 const { createFakeDb, createFakeFiles } = await import('./publish-test-fakes.mjs');
 
 const tokenKey = randomBytes(32).toString('base64');
@@ -185,6 +188,7 @@ test('OAuth callback stores encrypted tokens and closes the popup on success', a
   assert.equal(response.status, 200);
   assert.match(response.headers.get('content-type') ?? '', /text\/html/);
   assert.match(response.headers.get('content-security-policy') ?? '', /default-src 'none'/);
+  assert.ok(html.includes('YouTube is connected.'));
   assert.ok(html.includes('Connected as Test Channel.'));
   assert.match(response.headers.get('set-cookie') ?? '', /clutch_publish_oauth=/);
   assert.match(response.headers.get('set-cookie') ?? '', /Max-Age=0/i);
@@ -233,6 +237,95 @@ test('OAuth callback rejects a grant without all YouTube scopes and stores no ac
   assert.ok(html.includes('Allow YouTube upload and channel access to connect.'));
   assert.match(response.headers.get('set-cookie') ?? '', /Max-Age=0/i);
   assert.equal(calls.length, 1);
+  assert.equal(db.all('SELECT * FROM publish_accounts').length, 0);
+});
+
+test('OAuth callback rejects TikTok without granted scopes and stores no account', async () => {
+  const db = createFakeDb();
+  setHostedEnv(db);
+  let calls = 0;
+  globalThis.fetch = async (input) => {
+    calls += 1;
+    const url = String(input);
+    if (url === 'https://open.tiktokapis.com/v2/oauth/token/') {
+      return Response.json({
+        access_token: 'tt-access',
+        refresh_token: 'tt-refresh',
+        expires_in: 7200,
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+  assert.equal((await listAccounts()).status, 200);
+  const { req } = await makeCallbackRequest('tiktok');
+  const response = await silenceErrors(() => runCallback(req, 'tiktok'));
+  const html = await response.text();
+
+  assert.equal(response.status, 502);
+  assert.ok(html.includes('TikTok connection failed'));
+  assert.ok(html.includes('Allow TikTok posting access to connect.'));
+  assert.equal(calls, 1);
+  assert.equal(db.all('SELECT * FROM publish_accounts').length, 0);
+});
+
+test('OAuth callback rejects Instagram without all granted permissions and stores no account', async () => {
+  const db = createFakeDb();
+  setHostedEnv(db);
+  globalThis.fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.startsWith('https://graph.facebook.com/v27.0/oauth/access_token')) {
+      return Response.json({
+        access_token: url.includes('fb_exchange_token') ? 'ig-long-token' : 'ig-short-token',
+      });
+    }
+    if (url.startsWith('https://graph.facebook.com/v27.0/me/permissions')) {
+      return Response.json({
+        data: [
+          { permission: 'instagram_basic', status: 'granted' },
+          { permission: 'instagram_content_publish', status: 'declined' },
+          { permission: 'pages_show_list', status: 'granted' },
+          { permission: 'pages_read_engagement', status: 'granted' },
+        ],
+      });
+    }
+    if (url.startsWith('https://graph.facebook.com/v27.0/me/permissions')) {
+      return Response.json({
+        data: [
+          { permission: 'instagram_basic', status: 'granted' },
+          { permission: 'instagram_content_publish', status: 'granted' },
+          { permission: 'pages_show_list', status: 'granted' },
+          { permission: 'pages_read_engagement', status: 'granted' },
+          { permission: 'public_profile', status: 'granted' },
+        ],
+      });
+    }
+    if (url.startsWith('https://graph.facebook.com/v27.0/me/accounts')) {
+      return Response.json({
+        data: [
+          {
+            id: 'page_1',
+            name: 'Page',
+            access_token: 'ig-page-token',
+            instagram_business_account: {
+              id: '17841400000000000',
+              username: 'iguser',
+              name: 'IG User',
+              profile_picture_url: 'https://example.com/ig.jpg',
+            },
+          },
+        ],
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+  assert.equal((await listAccounts()).status, 200);
+  const { req } = await makeCallbackRequest('instagram');
+  const response = await silenceErrors(() => runCallback(req, 'instagram'));
+  const html = await response.text();
+
+  assert.equal(response.status, 502);
+  assert.ok(html.includes('Instagram connection failed'));
+  assert.ok(html.includes('Allow Instagram posting access to connect.'));
   assert.equal(db.all('SELECT * FROM publish_accounts').length, 0);
 });
 
@@ -306,14 +399,28 @@ test('accounts endpoint never returns token ciphertext', async () => {
   ]);
 });
 
-function makeUploadRequest({ accountId = seedAccountId, body, headers = {} } = {}) {
+function makeClipBytes(size, fill = 0) {
+  const bytes = new Uint8Array(size).fill(fill);
+  if (size >= PUBLISH_CLIP_SIGNATURE_BYTES) {
+    bytes.set([0x66, 0x74, 0x79, 0x70], 4);
+  }
+  return bytes;
+}
+
+function makeUploadRequest({
+  accountId = seedAccountId,
+  body,
+  headers = {},
+  duration = '12.5',
+  aspectRatio = '9:16',
+} = {}) {
   const params = new URLSearchParams({
     accountId,
     title: 'My clip',
     fileName: 'clip.mp4',
-    duration: '12.5',
-    aspectRatio: '9:16',
   });
+  if (duration !== null) params.set('duration', duration);
+  if (aspectRatio !== null) params.set('aspectRatio', aspectRatio);
   const init = {
     method: 'POST',
     headers: {
@@ -336,7 +443,7 @@ test('clip upload stores bytes in R2 and metadata in D1', async () => {
   await seedConnectedAccount(db);
   setHostedEnv(db, files);
 
-  const response = await uploadClip(makeUploadRequest({ body: new Uint8Array(1024).fill(7) }));
+  const response = await uploadClip(makeUploadRequest({ body: makeClipBytes(1024, 7) }));
   assert.equal(response.status, 201);
   const payload = await response.json();
   const clip = payload.clip;
@@ -362,6 +469,61 @@ test('clip upload stores bytes in R2 and metadata in D1', async () => {
   assert.equal(clips[0].size_bytes, 1024);
 });
 
+test('clip upload rejects bytes that do not match the declared video type', async () => {
+  const db = createFakeDb();
+  const files = createFakeFiles();
+  await seedConnectedAccount(db);
+  setHostedEnv(db, files);
+
+  const response = await uploadClip(
+    makeUploadRequest({ body: new TextEncoder().encode('<html>not a video</html>') }),
+  );
+  assert.equal(response.status, 415);
+  assert.match((await response.json()).error, /MP4 or WebM/);
+  assert.equal(files.objects.size, 0);
+  assert.equal(db.all('SELECT * FROM publish_clips').length, 0);
+});
+
+test('clip upload rejects an empty chunked body as empty', async () => {
+  const db = createFakeDb();
+  const files = createFakeFiles();
+  await seedConnectedAccount(db);
+  setHostedEnv(db, files);
+  const body = new ReadableStream({
+    start(controller) {
+      controller.close();
+    },
+  });
+
+  const response = await uploadClip(makeUploadRequest({ body }));
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /empty/i);
+  assert.equal(files.objects.size, 0);
+  assert.equal(db.all('SELECT * FROM publish_clips').length, 0);
+});
+
+test('clip upload requires a valid duration and clip shape', async () => {
+  const db = createFakeDb();
+  const files = createFakeFiles();
+  await seedConnectedAccount(db);
+  setHostedEnv(db, files);
+  const body = makeClipBytes(1024, 3);
+
+  for (const [options, pattern] of [
+    [{ duration: null }, /duration/i],
+    [{ duration: '4' }, /duration/i],
+    [{ duration: '125' }, /duration/i],
+    [{ aspectRatio: null }, /shape/i],
+    [{ aspectRatio: '2:1' }, /shape/i],
+  ]) {
+    const response = await uploadClip(makeUploadRequest({ body, ...options }));
+    assert.equal(response.status, 400);
+    assert.match((await response.json()).error, pattern);
+  }
+  assert.equal(files.putCalls, 0);
+  assert.equal(db.all('SELECT * FROM publish_clips').length, 0);
+});
+
 test('clip upload deletes the R2 object when the D1 insert fails', async () => {
   const db = createFakeDb();
   const files = createFakeFiles();
@@ -371,7 +533,7 @@ test('clip upload deletes the R2 object when the D1 insert fails', async () => {
   setHostedEnv(db, files);
 
   const response = await silenceErrors(() =>
-    uploadClip(makeUploadRequest({ body: new Uint8Array(512).fill(3) })),
+    uploadClip(makeUploadRequest({ body: makeClipBytes(512, 3) })),
   );
   assert.equal(response.status, 500);
   const payload = await response.json();
@@ -409,7 +571,7 @@ test('clip upload stops a streamed body that crosses the size limit', async () =
   await seedConnectedAccount(db);
   setHostedEnv(db, files);
 
-  const chunk = new Uint8Array(1024 * 1024);
+  const chunk = makeClipBytes(1024 * 1024);
   let sent = 0;
   const body = new ReadableStream({
     pull(controller) {
@@ -434,7 +596,11 @@ test('clip upload stops a streamed body that crosses the size limit', async () =
 async function uploadTestClip(db, files, payload) {
   await seedConnectedAccount(db);
   setHostedEnv(db, files);
-  const response = await uploadClip(makeUploadRequest({ body: payload }));
+  const body =
+    payload instanceof Uint8Array
+      ? makeClipBytes(payload.byteLength, payload[0] ?? 0)
+      : payload;
+  const response = await uploadClip(makeUploadRequest({ body }));
   assert.equal(response.status, 201);
   return (await response.json()).clip;
 }
@@ -903,6 +1069,82 @@ test('a YouTube upload network failure keeps the claim and blocks a duplicate po
   posts = db.all('SELECT * FROM publish_posts');
   assert.equal(posts.length, 1);
   assert.equal(posts[0].upload_state, 'uploading');
+});
+
+test('a late TikTok 401 refreshes the token, keeps the claim, and does not upload again', async () => {
+  const db = createFakeDb();
+  const files = createFakeFiles();
+  const clip = await uploadTestClip(db, files, new Uint8Array(256).fill(2));
+  const accountId = '666e4567-e89b-42d3-a456-426614174000';
+  await seedConnectedAccount(db, {
+    id: accountId,
+    provider: 'tiktok',
+    providerAccountId: 'tt_open_1',
+    displayName: 'TT User',
+    handle: '@creator',
+    accessToken: 'tt-access',
+    refreshToken: 'tt-refresh',
+    scopes: ['user.info.basic', 'video.publish'],
+  });
+  setHostedEnv(db, files);
+  let initCalls = 0;
+  let uploadCalls = 0;
+  let statusCalls = 0;
+  const tokenCalls = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init.method ?? 'GET').toUpperCase();
+    if (url === 'https://open.tiktokapis.com/v2/post/publish/video/init/' && method === 'POST') {
+      initCalls += 1;
+      return Response.json({
+        data: {
+          publish_id: 'tt_late_401',
+          upload_url: 'https://open-upload.tiktokapis.com/video/?upload_id=1&upload_token=x',
+        },
+        error: { code: 'ok', message: '' },
+      });
+    }
+    if (url.startsWith('https://open-upload.tiktokapis.com/video/') && method === 'PUT') {
+      uploadCalls += 1;
+      return new Response(null, { status: 201 });
+    }
+    if (url === 'https://open.tiktokapis.com/v2/post/publish/status/fetch/' && method === 'POST') {
+      statusCalls += 1;
+      return Response.json({ error: { code: 'access_token_invalid' } }, { status: 401 });
+    }
+    if (url === 'https://open.tiktokapis.com/v2/oauth/token/' && method === 'POST') {
+      tokenCalls.push(new URLSearchParams(String(init.body)));
+      return Response.json({
+        access_token: 'tt-refreshed',
+        refresh_token: 'tt-refresh-new',
+        expires_in: 7200,
+        scope: 'user.info.basic,video.publish',
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url} ${method}`);
+  };
+
+  const failed = await runPost(clip.id, accountId);
+  assert.equal(failed.status, 502);
+  assert.match((await failed.json()).error, /did not accept the connection/i);
+  assert.equal(initCalls, 1);
+  assert.equal(uploadCalls, 1);
+  assert.equal(statusCalls, 1);
+  assert.equal(tokenCalls.length, 1);
+  assert.equal(tokenCalls[0].get('grant_type'), 'refresh_token');
+  assert.equal(tokenCalls[0].get('refresh_token'), 'tt-refresh');
+
+  const row = db.get('SELECT * FROM publish_accounts WHERE id = ?', accountId);
+  assert.equal(await decryptToken(row.access_token_cipher, tokenKey), 'tt-refreshed');
+  assert.equal(await decryptToken(row.refresh_token_cipher, tokenKey), 'tt-refresh-new');
+  const posts = db.all('SELECT * FROM publish_posts');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].upload_state, 'uploading');
+  assert.equal(posts[0].provider_video_id, '');
+  const history = db.all('SELECT * FROM publish_history');
+  assert.equal(history.length, 1);
+  assert.equal(history[0].upload_state, 'uploading');
+  assert.match(history[0].error, /did not accept the connection/i);
 });
 
 test('posting a clip whose hosted file is missing releases the post claim', async () => {
@@ -1573,7 +1815,7 @@ test('a cross-posted YouTube post blocks a duplicate after reconnect', async () 
   await seedConnectedAccount(db);
   setHostedEnv(db, files);
   const uploaded = await uploadClip(
-    makeUploadRequest({ accountId: tiktokId, body: new Uint8Array(256).fill(6) }),
+    makeUploadRequest({ accountId: tiktokId, body: makeClipBytes(256, 6) }),
   );
   assert.equal(uploaded.status, 201);
   const clip = (await uploaded.json()).clip;
@@ -1672,6 +1914,17 @@ test('a reconnected Instagram account blocks a duplicate after link recovery', a
             : 'ig-short-token',
       });
     }
+    if (url.startsWith('https://graph.facebook.com/v27.0/me/permissions')) {
+      return Response.json({
+        data: [
+          { permission: 'instagram_basic', status: 'granted' },
+          { permission: 'instagram_content_publish', status: 'granted' },
+          { permission: 'pages_show_list', status: 'granted' },
+          { permission: 'pages_read_engagement', status: 'granted' },
+          { permission: 'public_profile', status: 'granted' },
+        ],
+      });
+    }
     if (url.startsWith('https://graph.facebook.com/v27.0/me/accounts')) {
       return Response.json({
         data: [
@@ -1743,6 +1996,41 @@ test('recovery rejects an invalid video ID or a clip with no stuck post', async 
   assert.equal(missing.status, 409);
   assert.match((await missing.json()).error, /waiting to be recovered/i);
   assert.equal(db.all('SELECT * FROM publish_posts').length, 0);
+});
+
+test('YouTube recovery matches the cleaned post title, not the clip title', async () => {
+  const db = createFakeDb();
+  const files = createFakeFiles();
+  const clip = await uploadTestClip(db, files, new Uint8Array(256).fill(6));
+  db.exec(`CREATE TRIGGER fail_post_save BEFORE UPDATE OF provider_video_id ON publish_posts
+    BEGIN SELECT RAISE(ABORT, 'D1 update failed'); END;`);
+  const uploadedAt = new Date().toISOString();
+  const google = stubYouTubePostFetch({
+    videoId: 'dQw4w9WgXcQ',
+    videoDetails: {
+      dQw4w9WgXcQ: {
+        channelId: 'UC_seed_channel',
+        title: 'Custom post title',
+        publishedAt: uploadedAt,
+      },
+    },
+    playlistItems: [
+      { videoId: 'dQw4w9WgXcQ', title: 'Custom post title', publishedAt: uploadedAt },
+    ],
+  });
+
+  const failed = await silenceErrors(() =>
+    runPost(clip.id, undefined, { caption: 'Custom post title' }),
+  );
+  assert.equal(failed.status, 502);
+  assert.equal(google.sessions[0].body.snippet.title, 'Custom post title');
+  db.exec('DROP TRIGGER fail_post_save');
+
+  const recovered = await runRecover(clip.id);
+  assert.equal(recovered.status, 200);
+  assert.equal((await recovered.json()).post.videoId, 'dQw4w9WgXcQ');
+  assert.equal(google.sessions.length, 1);
+  assert.equal(google.uploads.length, 1);
 });
 
 test('a stuck post is recovered without a video ID after the save response is lost', async () => {
@@ -2106,6 +2394,17 @@ test('OAuth callbacks connect TikTok, Instagram, and X accounts', async () => {
             : 'ig-short-token',
       });
     }
+    if (url.startsWith('https://graph.facebook.com/v27.0/me/permissions')) {
+      return Response.json({
+        data: [
+          { permission: 'instagram_basic', status: 'granted' },
+          { permission: 'instagram_content_publish', status: 'granted' },
+          { permission: 'pages_show_list', status: 'granted' },
+          { permission: 'pages_read_engagement', status: 'granted' },
+          { permission: 'public_profile', status: 'granted' },
+        ],
+      });
+    }
     if (url.startsWith('https://graph.facebook.com/v27.0/me/accounts')) {
       return Response.json({
         data: [
@@ -2144,10 +2443,15 @@ test('OAuth callbacks connect TikTok, Instagram, and X accounts', async () => {
     throw new Error(`Unexpected fetch: ${url}`);
   };
 
-  for (const provider of ['tiktok', 'instagram', 'x']) {
+  for (const [provider, label] of [
+    ['tiktok', 'TikTok'],
+    ['instagram', 'Instagram'],
+    ['x', 'X'],
+  ]) {
     const { req } = await makeCallbackRequest(provider);
     const response = await runCallback(req, provider);
     assert.equal(response.status, 200);
+    assert.ok((await response.text()).includes(`${label} is connected.`));
   }
 
   const rows = db.all('SELECT * FROM publish_accounts ORDER BY provider');

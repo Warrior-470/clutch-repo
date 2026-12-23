@@ -9,6 +9,7 @@ function escapeHtml(value: string): string {
 
 export interface OAuthResultPageInput {
   ok: boolean;
+  providerLabel?: string;
   message: string;
   returnTo: string;
   nonce: string;
@@ -20,12 +21,22 @@ export interface OAuthResultPageInput {
  */
 export function buildPublishOAuthResultPage({
   ok,
+  providerLabel,
   message,
   returnTo,
   nonce,
 }: OAuthResultPageInput): string {
-  const title = ok ? 'YouTube connected' : 'Connection failed';
-  const heading = ok ? 'YouTube is connected.' : 'Could not connect YouTube.';
+  const label = providerLabel?.trim() || 'Account';
+  const title = ok
+    ? `${label} connected`
+    : label === 'Account'
+      ? 'Connection failed'
+      : `${label} connection failed`;
+  const heading = ok
+    ? `${label} is connected.`
+    : label === 'Account'
+      ? 'Could not connect.'
+      : `Could not connect ${label}.`;
   const script = ok
     ? 'window.setTimeout(function(){window.close();},400);'
     : "(function(){var b=document.getElementById('close');if(b)b.addEventListener('click',function(){window.close();});})();";

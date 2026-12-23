@@ -16,6 +16,7 @@ import {
   buildPublishRedirectUri,
   exchangePublishProviderCode,
   findConfiguredPublishProvider,
+  getPublishScopeMessage,
   hasPublishProviderScopes,
 } from '@/lib/server/publish/providers';
 import { upsertPublishAccount } from '@/lib/server/publish/store';
@@ -25,6 +26,7 @@ export const dynamic = 'force-dynamic';
 
 interface OAuthPageOptions {
   ok: boolean;
+  providerLabel?: string;
   message: string;
   returnTo: string;
   status: number;
@@ -35,6 +37,7 @@ function oauthPageResponse(req: NextRequest, options: OAuthPageOptions): NextRes
   const nonce = randomBase64Url(16);
   const html = buildPublishOAuthResultPage({
     ok: options.ok,
+    providerLabel: options.providerLabel,
     message: options.message,
     returnTo: options.returnTo,
     nonce,
@@ -105,6 +108,7 @@ export async function GET(
   if (!savedState || savedState.provider !== provider.id) {
     return oauthPageResponse(req, {
       ok: false,
+      providerLabel: provider.label,
       message: 'This connection link expired. Start again.',
       returnTo: '/',
       status: 400,
@@ -119,6 +123,7 @@ export async function GET(
   if (!returnedState || !safeEqualStrings(returnedState, savedState.state)) {
     return oauthPageResponse(req, {
       ok: false,
+      providerLabel: provider.label,
       message: 'This connection link could not be verified. Start again.',
       returnTo,
       status: 400,
@@ -128,6 +133,7 @@ export async function GET(
   if (oauthError) {
     return oauthPageResponse(req, {
       ok: false,
+      providerLabel: provider.label,
       message:
         oauthError === 'access_denied'
           ? `${provider.label} connection was cancelled.`
@@ -142,6 +148,7 @@ export async function GET(
   if (!code) {
     return oauthPageResponse(req, {
       ok: false,
+      providerLabel: provider.label,
       message: 'This connection link could not be verified. Start again.',
       returnTo,
       status: 400,
@@ -152,6 +159,7 @@ export async function GET(
   if (!publishRuntime.db) {
     return oauthPageResponse(req, {
       ok: false,
+      providerLabel: provider.label,
       message: 'Publishing is not set up on this host yet.',
       returnTo,
       status: 503,
@@ -174,11 +182,7 @@ export async function GET(
     });
     const { tokens, identity } = auth;
     if (!hasPublishProviderScopes(provider.id, tokens.scopes)) {
-      const scopeMessage =
-        provider.id === 'youtube'
-          ? 'Allow YouTube upload and channel access to connect.'
-          : `Allow ${provider.label} posting access to connect.`;
-      throw new PublishOAuthError(scopeMessage);
+      throw new PublishOAuthError(getPublishScopeMessage(provider.id));
     }
     const now = Date.now();
     const accessTokenCipher = await encryptToken(tokens.accessToken, publishRuntime.tokenKey);
@@ -202,6 +206,7 @@ export async function GET(
 
     return oauthPageResponse(req, {
       ok: true,
+      providerLabel: provider.label,
       message: `Connected as ${account.displayName}. You can close this window and upload your clip.`,
       returnTo,
       status: 200,
@@ -214,6 +219,7 @@ export async function GET(
     );
     return oauthPageResponse(req, {
       ok: false,
+      providerLabel: provider.label,
       message:
         error instanceof PublishOAuthError
           ? error.message

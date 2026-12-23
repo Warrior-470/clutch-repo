@@ -67,6 +67,7 @@ const {
   cleanPublishClipFileName,
   cleanPublishClipTitle,
   isPublishRecordId,
+  matchesPublishClipSignature,
   normalizePublishClipMime,
   parsePublishClipAspectRatio,
   parsePublishClipDuration,
@@ -297,9 +298,28 @@ test('clip upload metadata is cleaned and bounded', () => {
   assert.equal(parsePublishClipAspectRatio('9:16'), '9:16');
   assert.equal(parsePublishClipAspectRatio('2:1'), null);
   assert.equal(parsePublishClipDuration('60.1234'), 60.123);
+  assert.equal(parsePublishClipDuration('5'), 5);
+  assert.equal(parsePublishClipDuration('120'), 120);
+  assert.equal(parsePublishClipDuration(null), null);
+  assert.equal(parsePublishClipDuration(''), null);
+  assert.equal(parsePublishClipDuration('0'), null);
+  assert.equal(parsePublishClipDuration('4.5'), null);
+  assert.equal(parsePublishClipDuration('125'), null);
   assert.equal(parsePublishClipDuration('-1'), null);
   assert.equal(parsePublishClipDuration('9999'), null);
+  assert.equal(parsePublishClipDuration('1e2'), null);
   assert.equal(parsePublishClipDuration('nope'), null);
+
+  const mp4Prefix = new Uint8Array(16);
+  mp4Prefix.set([0x66, 0x74, 0x79, 0x70], 4);
+  assert.equal(matchesPublishClipSignature(mp4Prefix, 'video/mp4'), true);
+  assert.equal(matchesPublishClipSignature(mp4Prefix.slice(0, 8), 'video/mp4'), false);
+  assert.equal(matchesPublishClipSignature(mp4Prefix, 'video/webm'), false);
+  assert.equal(
+    matchesPublishClipSignature(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]), 'video/webm'),
+    true,
+  );
+  assert.equal(matchesPublishClipSignature(new Uint8Array([0x1a, 0x45, 0xdf]), 'video/webm'), false);
 
   const fileName = cleanPublishClipFileName('../../evil/clip.webm', 'mp4');
   assert.ok(!fileName.includes('/'));
@@ -531,6 +551,26 @@ test('refresh failures report whether the account must reconnect', async () => {
             access_token: 'ya29.new',
             expires_in: 3600,
             scope: YOUTUBE_OAUTH_SCOPES[0],
+          }),
+      }),
+    isCode('reauth_required'),
+  );
+
+  const unscoped = await seedTokenAccount(db, {
+    refreshToken: '1//unscoped',
+    expiresAt: now - 1,
+    providerAccountId: 'UC_unscoped',
+    now,
+  });
+  await assert.rejects(
+    () =>
+      getPublishAccessToken({
+        ...shared,
+        accountId: unscoped.id,
+        fetcher: async () =>
+          Response.json({
+            access_token: 'ya29.new',
+            expires_in: 3600,
           }),
       }),
     isCode('reauth_required'),
@@ -948,6 +988,7 @@ test('refresh reports missing provider setup and accounts removed mid-refresh', 
 test('OAuth popup result page escapes content and closes cleanly', () => {
   const errorHtml = buildPublishOAuthResultPage({
     ok: false,
+    providerLabel: 'Instagram',
     message: 'Bad <script>alert(1)</script>',
     returnTo: '/studio?x=1',
     nonce: 'test-nonce',
@@ -957,9 +998,12 @@ test('OAuth popup result page escapes content and closes cleanly', () => {
   assert.ok(errorHtml.includes('nonce="test-nonce"'));
   assert.ok(errorHtml.includes('href="/studio?x=1"'));
   assert.ok(errorHtml.includes('id="close"'));
+  assert.ok(errorHtml.includes('<title>Instagram connection failed</title>'));
+  assert.ok(errorHtml.includes('Could not connect Instagram.'));
 
   const okHtml = buildPublishOAuthResultPage({
     ok: true,
+    providerLabel: 'TikTok',
     message: 'Connected as Test Channel.',
     returnTo: '/',
     nonce: 'test-nonce',
@@ -967,6 +1011,8 @@ test('OAuth popup result page escapes content and closes cleanly', () => {
   assert.ok(okHtml.includes('window.close()'));
   assert.ok(!okHtml.includes('id="close"'));
   assert.ok(okHtml.includes('href="/"'));
+  assert.ok(okHtml.includes('<title>TikTok connected</title>'));
+  assert.ok(okHtml.includes('TikTok is connected.'));
 });
 
 test('TikTok, Instagram, and X providers build authorize URLs and scope checks', async () => {
@@ -1040,10 +1086,13 @@ test('TikTok, Instagram, and X providers build authorize URLs and scope checks',
 
   assert.equal(hasPublishProviderScopes('tiktok', [...TIKTOK_OAUTH_SCOPES]), true);
   assert.equal(hasPublishProviderScopes('tiktok', ['user.info.basic']), false);
+  assert.equal(hasPublishProviderScopes('tiktok', []), false);
   assert.equal(hasPublishProviderScopes('instagram', [...INSTAGRAM_OAUTH_SCOPES]), true);
   assert.equal(hasPublishProviderScopes('instagram', ['instagram_basic']), false);
+  assert.equal(hasPublishProviderScopes('instagram', []), false);
   assert.equal(hasPublishProviderScopes('x', [...X_OAUTH_SCOPES]), true);
   assert.equal(hasPublishProviderScopes('x', ['tweet.read', 'tweet.write']), false);
+  assert.equal(hasPublishProviderScopes('x', []), false);
 });
 
 test('TikTok and X token refreshes use the right provider credentials', async () => {

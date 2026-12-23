@@ -11,7 +11,7 @@ import {
   type PublishPostDetails,
   type PublishProviderId,
 } from '@/lib/publish';
-import { MAX_CLIP_SECONDS } from '@/lib/types';
+import { MAX_CLIP_SECONDS, MIN_CLIP_SECONDS } from '@/lib/types';
 
 const RECORD_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const YOUTUBE_VIDEO_ID_PATTERN = /^[A-Za-z0-9_-]{11}$/;
@@ -69,10 +69,47 @@ export function parsePublishClipAspectRatio(value: string | null): AspectRatioId
     : null;
 }
 
+export const PUBLISH_CLIP_SIGNATURE_BYTES = 12;
+const PUBLISH_CLIP_DURATION_TOLERANCE_SECONDS = 0.05;
+
+/** Checks the file header matches the declared video type. */
+export function matchesPublishClipSignature(
+  prefix: Uint8Array,
+  mimeType: PublishClipMimeType,
+): boolean {
+  if (mimeType === 'video/mp4') {
+    return (
+      prefix.byteLength >= PUBLISH_CLIP_SIGNATURE_BYTES &&
+      prefix[4] === 0x66 &&
+      prefix[5] === 0x74 &&
+      prefix[6] === 0x79 &&
+      prefix[7] === 0x70
+    );
+  }
+  if (mimeType === 'video/webm') {
+    return (
+      prefix.byteLength >= 4 &&
+      prefix[0] === 0x1a &&
+      prefix[1] === 0x45 &&
+      prefix[2] === 0xdf &&
+      prefix[3] === 0xa3
+    );
+  }
+  return false;
+}
+
 export function parsePublishClipDuration(value: string | null): number | null {
-  if (value === null || value.trim() === '') return null;
-  const duration = Number(value);
-  if (!Number.isFinite(duration) || duration < 0 || duration > MAX_CLIP_SECONDS + 5) return null;
+  if (value === null) return null;
+  const trimmed = value.trim();
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return null;
+  const duration = Number(trimmed);
+  if (
+    !Number.isFinite(duration) ||
+    duration < MIN_CLIP_SECONDS - PUBLISH_CLIP_DURATION_TOLERANCE_SECONDS ||
+    duration > MAX_CLIP_SECONDS + PUBLISH_CLIP_DURATION_TOLERANCE_SECONDS
+  ) {
+    return null;
+  }
   return Number(duration.toFixed(3));
 }
 

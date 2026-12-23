@@ -867,7 +867,6 @@ async function exchangeTikTokCode(input: ExchangePublishCodeInput): Promise<YouT
   });
   const tokens = parseYouTubeTokenData(data, Date.now());
   if (!tokens) throw new PublishOAuthError('TikTok did not return an access token. Try again.');
-  if (tokens.scopes.length === 0) tokens.scopes = [...TIKTOK_OAUTH_SCOPES];
   return tokens;
 }
 
@@ -923,7 +922,6 @@ async function exchangeXCode(input: ExchangePublishCodeInput): Promise<YouTubeTo
   );
   const tokens = parseYouTubeTokenData(data, Date.now());
   if (!tokens) throw new PublishOAuthError('X did not return an access token. Try again.');
-  if (tokens.scopes.length === 0) tokens.scopes = [...X_OAUTH_SCOPES];
   return tokens;
 }
 
@@ -988,6 +986,29 @@ async function exchangeInstagram(
   const longToken = typeof longData.access_token === 'string' ? longData.access_token.trim() : '';
   if (!longToken) throw new PublishOAuthError('Instagram did not return an access token. Try again.');
 
+  const permissionsUrl = new URL(`${INSTAGRAM_GRAPH_BASE}/me/permissions`);
+  permissionsUrl.searchParams.set('access_token', longToken);
+  const permissionsData = await fetchProviderJson(
+    permissionsUrl.toString(),
+    { method: 'GET', headers: { Accept: 'application/json' } },
+    fetcher,
+    'Could not reach Instagram. Check the connection and try again.',
+    'Instagram did not return the account permissions. Try again.',
+    'Instagram did not accept the connection. Try connecting again.',
+  );
+  const permissions = Array.isArray(permissionsData.data) ? permissionsData.data : [];
+  const grantedScopes: string[] = [];
+  for (const raw of permissions) {
+    if (!raw || typeof raw !== 'object') continue;
+    const entry = raw as Record<string, unknown>;
+    if (entry.status !== 'granted' || typeof entry.permission !== 'string') continue;
+    const permission = entry.permission.trim();
+    if (permission && !grantedScopes.includes(permission)) grantedScopes.push(permission);
+  }
+  if (!hasPublishProviderScopes('instagram', grantedScopes)) {
+    throw new PublishOAuthError(getPublishScopeMessage('instagram'));
+  }
+
   const accountsUrl = new URL(`${INSTAGRAM_GRAPH_BASE}/me/accounts`);
   accountsUrl.searchParams.set(
     'fields',
@@ -1019,7 +1040,7 @@ async function exchangeInstagram(
         accessToken: pageToken,
         refreshToken: null,
         expiresAt: null,
-        scopes: [...INSTAGRAM_OAUTH_SCOPES],
+        scopes: grantedScopes.slice(0, 20),
       },
       identity: {
         providerAccountId: igId.slice(0, 128),
@@ -1038,7 +1059,7 @@ export function getPublishScopeMessage(providerId: PublishProviderId): string {
 }
 
 function assertProviderScopes(providerId: PublishProviderId, tokens: YouTubeTokens): void {
-  if (tokens.scopes.length > 0 && !hasPublishProviderScopes(providerId, tokens.scopes)) {
+  if (!hasPublishProviderScopes(providerId, tokens.scopes)) {
     throw new PublishOAuthError(getPublishScopeMessage(providerId));
   }
 }
@@ -1066,7 +1087,9 @@ export async function exchangePublishProviderCode(
     const identity = await fetchXIdentity(tokens.accessToken, fetcher);
     return { tokens, identity };
   }
-  return exchangeInstagram(input);
+  const auth = await exchangeInstagram(input);
+  assertProviderScopes(providerId, auth.tokens);
+  return auth;
 }
 
 export async function refreshPublishProviderToken(

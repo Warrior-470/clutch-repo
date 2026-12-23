@@ -136,12 +136,9 @@ export async function getPublishAccessToken({
     );
   }
 
-  if (
-    refreshed.scopes.length > 0 &&
-    !hasPublishProviderScopes(record.provider, refreshed.scopes)
-  ) {
+  if (!hasPublishProviderScopes(record.provider, refreshed.scopes)) {
     throw new PublishTokenError(
-      `${label} access was reduced. Connect the account again.`,
+      `${label} did not confirm posting access. Connect the account again.`,
       'reauth_required',
     );
   }

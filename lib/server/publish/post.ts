@@ -283,6 +283,7 @@ export async function postPublishClip({
   };
 
   let uploaded: { videoId: string; videoUrl: string };
+  let keepClaim = false;
   try {
     await insertPublishHistory(db, {
       id: claimId,
@@ -315,17 +316,33 @@ export async function postPublishClip({
     try {
       uploaded = await attempt(false);
     } catch (error) {
-      if (!(error instanceof PublishUploadError) || error.status !== 401 || error.keepClaim) {
+      if (!(error instanceof PublishUploadError) || error.status !== 401) {
+        throw error;
+      }
+      if (error.keepClaim) {
+        keepClaim = true;
+        try {
+          await getPublishAccessToken({
+            db,
+            runtime,
+            workspaceId,
+            accountId,
+            fetcher,
+            now,
+            forceRefresh: true,
+          });
+        } catch {
+          // Keep the claim and the original error. The account needs a fresh sign-in.
+        }
         throw error;
       }
       try {
         uploaded = await attempt(true);
       } catch (retryError) {
-        if (
-          retryError instanceof PublishUploadError &&
-          retryError.status === 401 &&
-          !retryError.keepClaim
-        ) {
+        if (retryError instanceof PublishUploadError && retryError.keepClaim) {
+          keepClaim = true;
+        }
+        if (retryError instanceof PublishUploadError && retryError.status === 401) {
           throw new PublishTokenError(
             `${providerLabel} did not accept the connection. Connect the account again.`,
             'reauth_required',
@@ -335,7 +352,7 @@ export async function postPublishClip({
       }
     }
   } catch (error) {
-    const keepClaim = error instanceof PublishUploadError && error.keepClaim;
+    keepClaim = keepClaim || (error instanceof PublishUploadError && error.keepClaim);
     const message = publishAttemptMessage(error, providerLabel);
     if (keepClaim) {
       await setPublishHistoryError(db, {
@@ -526,11 +543,12 @@ export async function recoverPublishClipPost({
       }
       resolvedVideoId = requested;
     } else {
+      const historyEntry = await getPublishHistoryEntry(db, workspaceId, state.id);
       const match = await runLookup((accessToken) =>
         findYouTubeUploadedVideo({
           accessToken,
           channelId: youtubeAccount.providerAccountId,
-          title: clip.title,
+          title: historyEntry?.caption || clip.title,
           uploadedAfter: state.postedAt,
           uploadedBefore: now,
           fetcher,
