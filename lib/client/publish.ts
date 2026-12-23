@@ -1,0 +1,444 @@
+import {
+  isPublishPostPrivacy,
+  isPublishProviderId,
+  type PublishAccount,
+  type PublishClip,
+  type PublishHistoryEntry,
+  type PublishHistoryState,
+  type PublishPost,
+  type PublishPostDetails,
+  type PublishProviderId,
+  type PublishProviderInfo,
+  type PublishRecoverableClip,
+  type PublishStatus,
+} from '@/lib/publish';
+import type { AspectRatioId } from '@/lib/types';
+
+async function responseError(response: Response, fallback: string): Promise<string> {
+  try {
+    const payload = (await response.json()) as { error?: unknown };
+    if (typeof payload.error === 'string' && payload.error) return payload.error;
+  } catch {
+    // Use the fallback when the body is not JSON.
+  }
+  return fallback;
+}
+
+function parseAccounts(payload: unknown): PublishAccount[] {
+  const rawAccounts =
+    payload && typeof payload === 'object' && Array.isArray((payload as { accounts?: unknown }).accounts)
+      ? ((payload as { accounts: unknown[] }).accounts)
+      : [];
+  const accounts: PublishAccount[] = [];
+  for (const raw of rawAccounts) {
+    if (!raw || typeof raw !== 'object') continue;
+    const record = raw as Record<string, unknown>;
+    if (
+      typeof record.id !== 'string' ||
+      !isPublishProviderId(record.provider) ||
+      typeof record.displayName !== 'string'
+    ) {
+      continue;
+    }
+    accounts.push({
+      id: record.id,
+      provider: record.provider,
+      displayName: record.displayName,
+      handle: typeof record.handle === 'string' ? record.handle : null,
+      avatarUrl: typeof record.avatarUrl === 'string' ? record.avatarUrl : null,
+      expiresAt: typeof record.expiresAt === 'number' ? record.expiresAt : null,
+      connectedAt: typeof record.connectedAt === 'number' ? record.connectedAt : 0,
+    });
+  }
+  return accounts;
+}
+
+export async function fetchPublishStatus(signal?: AbortSignal): Promise<PublishStatus> {
+  const response = await fetch('/api/publish/status', { cache: 'no-store', signal });
+  if (!response.ok) throw new Error('Could not check whether Publish is available.');
+  const payload = (await response.json()) as { enabled?: unknown; providers?: unknown };
+  if (payload.enabled !== true || !Array.isArray(payload.providers)) {
+    return { enabled: false, providers: [] };
+  }
+  const providers: PublishProviderInfo[] = [];
+  for (const raw of payload.providers) {
+    if (!raw || typeof raw !== 'object') continue;
+    const record = raw as Record<string, unknown>;
+    if (isPublishProviderId(record.id) && typeof record.label === 'string') {
+      providers.push({ id: record.id, label: record.label });
+    }
+  }
+  return { enabled: providers.length > 0, providers };
+}
+
+export async function fetchPublishAccounts(signal?: AbortSignal): Promise<PublishAccount[]> {
+  const response = await fetch('/api/publish/accounts', { cache: 'no-store', signal });
+  if (!response.ok) {
+    throw new Error(await responseError(response, 'Could not load connected accounts. Try again.'));
+  }
+  const payload = await response.json().catch(() => null);
+  return parseAccounts(payload);
+}
+
+export async function disconnectPublishAccount(accountId: string): Promise<void> {
+  const response = await fetch(`/api/publish/accounts?id=${encodeURIComponent(accountId)}`, {
+    method: 'DELETE',
+  });
+  if (!response.ok) {
+    throw new Error(await responseError(response, 'Could not remove that account. Try again.'));
+  }
+}
+
+export function publishOAuthStartUrl(provider: PublishProviderId): string {
+  const returnTo = window.location.pathname || '/';
+  return `/api/publish/oauth/${provider}/start?returnTo=${encodeURIComponent(returnTo)}`;
+}
+
+export interface UploadPublishedClipInput {
+  accountId: string;
+  title: string;
+  fileName: string;
+  blob: Blob;
+  duration?: number;
+  aspectRatio?: AspectRatioId;
+}
+
+export async function uploadPublishedClip(input: UploadPublishedClipInput): Promise<PublishClip> {
+  const params = new URLSearchParams();
+  params.set('accountId', input.accountId);
+  params.set('title', input.title);
+  params.set('fileName', input.fileName);
+  if (typeof input.duration === 'number' && Number.isFinite(input.duration)) {
+    params.set('duration', String(input.duration));
+  }
+  if (input.aspectRatio) params.set('aspectRatio', input.aspectRatio);
+
+  const blobType = input.blob.type.split(';')[0].trim().toLowerCase();
+  const contentType =
+    blobType || (input.fileName.toLowerCase().endsWith('.webm') ? 'video/webm' : 'video/mp4');
+
+  let response: Response;
+  try {
+    response = await fetch(`/api/publish/clips?${params.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': contentType },
+      body: input.blob,
+      signal: AbortSignal.timeout(300_000),
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'TimeoutError') {
+      throw new Error('The upload timed out. Try a shorter clip or a better connection.');
+    }
+    throw new Error('The upload could not reach Clutch. Check your connection and try again.');
+  }
+  if (!response.ok) {
+    throw new Error(await responseError(response, 'The clip could not be uploaded. Try again.'));
+  }
+  const payload = (await response.json().catch(() => null)) as {
+    clip?: Partial<PublishClip>;
+  } | null;
+  const clip = payload?.clip;
+  if (
+    !clip ||
+    typeof clip.id !== 'string' ||
+    typeof clip.fileName !== 'string' ||
+    typeof clip.sizeBytes !== 'number'
+  ) {
+    throw new Error('The upload finished but the response was unreadable. Try again.');
+  }
+  return clip as PublishClip;
+}
+
+export async function fetchRecoverableClips(
+  signal?: AbortSignal,
+): Promise<PublishRecoverableClip[]> {
+  const response = await fetch('/api/publish/clips/recoverable', {
+    cache: 'no-store',
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(
+      await responseError(response, 'Could not check unfinished posts. Try again.'),
+    );
+  }
+  const payload = (await response.json().catch(() => null)) as { clips?: unknown } | null;
+  if (!payload || !Array.isArray(payload.clips)) return [];
+  const clips: PublishRecoverableClip[] = [];
+  for (const raw of payload.clips) {
+    if (!raw || typeof raw !== 'object') continue;
+    const record = raw as Record<string, unknown>;
+    if (
+      typeof record.id !== 'string' ||
+      typeof record.accountId !== 'string' ||
+      !isPublishProviderId(record.provider) ||
+      typeof record.title !== 'string' ||
+      typeof record.fileName !== 'string' ||
+      typeof record.mimeType !== 'string' ||
+      typeof record.sizeBytes !== 'number' ||
+      typeof record.createdAt !== 'number' ||
+      typeof record.claimedAt !== 'number'
+    ) {
+      continue;
+    }
+    clips.push({
+      id: record.id,
+      accountId: record.accountId,
+      provider: record.provider,
+      title: record.title,
+      fileName: record.fileName,
+      mimeType: record.mimeType,
+      sizeBytes: record.sizeBytes,
+      durationSeconds:
+        typeof record.durationSeconds === 'number' ? record.durationSeconds : null,
+      aspectRatio: typeof record.aspectRatio === 'string' ? record.aspectRatio : null,
+      createdAt: record.createdAt,
+      claimedAt: record.claimedAt,
+    });
+  }
+  return clips;
+}
+
+const HISTORY_STATES: readonly PublishHistoryState[] = [
+  'uploading',
+  'posted',
+  'failed',
+  'released',
+];
+
+function parseHistory(payload: unknown): PublishHistoryEntry[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const rawEntries = (payload as { entries?: unknown }).entries;
+  if (!Array.isArray(rawEntries)) return [];
+  const entries: PublishHistoryEntry[] = [];
+  for (const raw of rawEntries) {
+    if (!raw || typeof raw !== 'object') continue;
+    const record = raw as Record<string, unknown>;
+    if (
+      typeof record.id !== 'string' ||
+      typeof record.clipId !== 'string' ||
+      typeof record.accountId !== 'string' ||
+      !isPublishProviderId(record.provider) ||
+      typeof record.clipTitle !== 'string' ||
+      typeof record.fileName !== 'string' ||
+      typeof record.accountDisplayName !== 'string' ||
+      typeof record.state !== 'string' ||
+      !(HISTORY_STATES as readonly string[]).includes(record.state) ||
+      typeof record.createdAt !== 'number' ||
+      typeof record.updatedAt !== 'number'
+    ) {
+      continue;
+    }
+    entries.push({
+      id: record.id,
+      clipId: record.clipId,
+      accountId: record.accountId,
+      provider: record.provider,
+      providerAccountId:
+        typeof record.providerAccountId === 'string' ? record.providerAccountId : null,
+      clipTitle: record.clipTitle,
+      fileName: record.fileName,
+      accountDisplayName: record.accountDisplayName,
+      accountHandle: typeof record.accountHandle === 'string' ? record.accountHandle : null,
+      state: record.state as PublishHistoryState,
+      caption: typeof record.caption === 'string' ? record.caption : null,
+      description: typeof record.description === 'string' ? record.description : null,
+      privacy: isPublishPostPrivacy(record.privacy) ? record.privacy : null,
+      postUrl: typeof record.postUrl === 'string' ? record.postUrl : null,
+      error: typeof record.error === 'string' ? record.error : null,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+      postedAt: typeof record.postedAt === 'number' ? record.postedAt : null,
+    });
+  }
+  return entries;
+}
+
+export async function fetchPublishHistory(
+  signal?: AbortSignal,
+): Promise<PublishHistoryEntry[]> {
+  const response = await fetch('/api/publish/history', { cache: 'no-store', signal });
+  if (!response.ok) {
+    throw new Error(await responseError(response, 'Could not load publish history. Try again.'));
+  }
+  return parseHistory(await response.json().catch(() => null));
+}
+
+export interface PublishRecovery {
+  videoId: string | null;
+  videoUrl: string | null;
+  accountId?: string | null;
+}
+
+export class PostPublishedClipError extends Error {
+  readonly recovery: PublishRecovery | null;
+
+  constructor(message: string, recovery: PublishRecovery | null = null) {
+    super(message);
+    this.name = 'PostPublishedClipError';
+    this.recovery = recovery;
+  }
+}
+
+function parsePostPayload(payload: unknown): PublishPost | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const post = (payload as { post?: Partial<PublishPost> }).post;
+  if (
+    !post ||
+    typeof post.clipId !== 'string' ||
+    typeof post.accountId !== 'string' ||
+    !isPublishProviderId(post.provider) ||
+    typeof post.videoId !== 'string' ||
+    typeof post.videoUrl !== 'string' ||
+    typeof post.postedAt !== 'number'
+  ) {
+    return null;
+  }
+  return post as PublishPost;
+}
+
+function parsePostResponse(payload: unknown, clipId: string): PublishPost | null {
+  const post = parsePostPayload(payload);
+  return post && post.clipId === clipId ? post : null;
+}
+
+export async function postPublishedClip(
+  clipId: string,
+  accountId?: string,
+  details?: PublishPostDetails,
+): Promise<PublishPost> {
+  const params = new URLSearchParams();
+  if (accountId) params.set('accountId', accountId);
+  const query = params.toString();
+  let response: Response;
+  try {
+    response = await fetch(
+      `/api/publish/clips/${encodeURIComponent(clipId)}/post${query ? `?${query}` : ''}`,
+      {
+        method: 'POST',
+        headers: details ? { 'Content-Type': 'application/json' } : undefined,
+        body: details ? JSON.stringify(details) : undefined,
+        signal: AbortSignal.timeout(300_000),
+      },
+    );
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'TimeoutError') {
+      throw new Error('The post timed out. Check the platform before trying again.');
+    }
+    throw new Error('The post request could not reach Clutch. Check your connection and try again.');
+  }
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => null)) as {
+      error?: unknown;
+      videoId?: unknown;
+      videoUrl?: unknown;
+      accountId?: unknown;
+    } | null;
+    const message =
+      typeof payload?.error === 'string' && payload.error
+        ? payload.error
+        : 'The clip could not be posted. Try again.';
+    const recovery =
+      typeof payload?.videoId === 'string' && typeof payload?.videoUrl === 'string'
+        ? {
+            videoId: payload.videoId,
+            videoUrl: payload.videoUrl,
+            accountId: typeof payload.accountId === 'string' ? payload.accountId : null,
+          }
+        : null;
+    throw new PostPublishedClipError(message, recovery);
+  }
+  const payload = (await response.json().catch(() => null)) as unknown;
+  const post = parsePostResponse(payload, clipId);
+  if (!post) {
+    throw new Error('The post finished but the response was unreadable. Try again.');
+  }
+  return post;
+}
+
+export async function retryPublishedHistoryEntry(historyId: string): Promise<PublishPost> {
+  let response: Response;
+  try {
+    response = await fetch(
+      `/api/publish/history/${encodeURIComponent(historyId)}/retry`,
+      {
+        method: 'POST',
+        signal: AbortSignal.timeout(300_000),
+      },
+    );
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'TimeoutError') {
+      throw new Error('The post timed out. Check the platform before trying again.');
+    }
+    throw new Error('The retry request could not reach Clutch. Check your connection and try again.');
+  }
+  if (!response.ok) {
+    throw new Error(await responseError(response, 'The post could not be retried. Try again.'));
+  }
+  const payload = (await response.json().catch(() => null)) as unknown;
+  const post = parsePostPayload(payload);
+  if (!post) {
+    throw new Error('The retry finished but the response was unreadable. Try again.');
+  }
+  return post;
+}
+
+export interface RecoverPublishedClipOptions {
+  videoId?: string;
+  accountId?: string;
+  postUrl?: string;
+}
+
+export async function recoverPublishedClip(
+  clipId: string,
+  options: RecoverPublishedClipOptions = {},
+): Promise<PublishPost> {
+  const params = new URLSearchParams();
+  if (options.videoId) params.set('videoId', options.videoId);
+  if (options.accountId) params.set('accountId', options.accountId);
+  if (options.postUrl) params.set('postUrl', options.postUrl);
+  const query = params.toString();
+  let response: Response;
+  try {
+    response = await fetch(
+      `/api/publish/clips/${encodeURIComponent(clipId)}/recover${query ? `?${query}` : ''}`,
+      { method: 'POST' },
+    );
+  } catch {
+    throw new Error('The recovery request could not reach Clutch. Check your connection and try again.');
+  }
+  if (!response.ok) {
+    throw new Error(
+      await responseError(response, 'The post record could not be recovered. Try again.'),
+    );
+  }
+  const payload = (await response.json().catch(() => null)) as unknown;
+  const post = parsePostResponse(payload, clipId);
+  if (!post) {
+    throw new Error('The recovery finished but the response was unreadable. Try again.');
+  }
+  return post;
+}
+
+export async function releasePublishedClipClaim(clipId: string, accountId: string): Promise<void> {
+  const params = new URLSearchParams({
+    action: 'release',
+    confirmRelease: '1',
+    accountId,
+  });
+  let response: Response;
+  try {
+    response = await fetch(
+      `/api/publish/clips/${encodeURIComponent(clipId)}/recover?${params.toString()}`,
+      { method: 'POST' },
+    );
+  } catch {
+    throw new Error('The release request could not reach Clutch. Check your connection and try again.');
+  }
+  if (!response.ok) {
+    throw new Error(await responseError(response, 'The claim could not be released. Try again.'));
+  }
+  const payload = (await response.json().catch(() => null)) as { released?: unknown } | null;
+  if (payload?.released !== true) {
+    throw new Error('The claim could not be released. Try again.');
+  }
+}

@@ -1,5 +1,5 @@
 import { NextRequest } from 'next/server';
-import { transcribeWithDeepgram } from '@/lib/server/deepgram';
+import { getDeepgramApiKey, transcribeWithDeepgram } from '@/lib/server/deepgram';
 import { isWorkersRuntime } from '@/lib/server/runtime';
 import { isSameOriginRequest } from '@/lib/server/request';
 import { allowTranscribeRequest } from '@/lib/server/transcribe-guard';
@@ -22,7 +22,7 @@ function jsonError(message: string, status: number): Response {
 export async function POST(req: NextRequest) {
   if (!isWorkersRuntime()) return jsonError('This route is only for the hosted preview.', 404);
   if (!isSameOriginRequest(req)) return jsonError('This route is only available inside Clutch.', 403);
-  const key = process.env.DEEPGRAM_API_KEY?.trim();
+  const key = getDeepgramApiKey();
   if (!key) {
     return Response.json({
       words: [] as WordTimestamp[],

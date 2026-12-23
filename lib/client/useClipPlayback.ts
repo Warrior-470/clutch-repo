@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { clampNumber } from '@/lib/captions';
-import type { FrameLayout, StreamSource } from '@/lib/types';
+import type { BackdropStyle, FrameLayout, StreamSource } from '@/lib/types';
 
 function setMediaTime(element: HTMLVideoElement | null, time: number): void {
   if (!element || element.readyState < 1) return;
@@ -23,6 +23,7 @@ interface UseClipPlaybackOptions {
   clipStart: number;
   clipEnd: number;
   layout: FrameLayout;
+  backdropStyle: BackdropStyle;
   initialTime: number;
   onBlockedPlay: () => void;
 }
@@ -36,6 +37,7 @@ export function useClipPlayback({
   clipStart,
   clipEnd,
   layout,
+  backdropStyle,
   initialTime,
   onBlockedPlay,
 }: UseClipPlaybackOptions) {
@@ -49,16 +51,17 @@ export function useClipPlayback({
   const bgVideoRef = useRef<HTMLVideoElement>(null);
   const absTimeRef = useRef(initialTime);
   const isPlayingRef = useRef(false);
-  const layoutRef = useRef(layout);
+  const showBackground = layout === 'fit' && backdropStyle === 'blur';
+  const backgroundRef = useRef(showBackground);
 
   useEffect(() => {
     isPlayingRef.current = isPlaying;
   }, [isPlaying]);
 
   useEffect(() => {
-    layoutRef.current = layout;
-    if (layout !== 'blur') bgVideoRef.current?.pause();
-  }, [layout]);
+    backgroundRef.current = showBackground;
+    if (!showBackground) bgVideoRef.current?.pause();
+  }, [showBackground]);
 
   // Stop the preview player and any result video when the tab is hidden.
   useEffect(() => {
@@ -92,7 +95,7 @@ export function useClipPlayback({
       if (bg && bg.readyState >= 1) {
         syncMediaTime(bg, target, tolerance);
         bg.muted = true;
-        if (isPlayingRef.current && layoutRef.current === 'blur' && bg.paused) {
+        if (isPlayingRef.current && backgroundRef.current && bg.paused) {
           bg.play().catch(() => {});
         }
       }
@@ -196,7 +199,7 @@ export function useClipPlayback({
       playPromise
         .then(() => {
           setIsPlaying(true);
-          if (bg && layoutRef.current === 'blur') bg.play().catch(() => {});
+          if (bg && backgroundRef.current) bg.play().catch(() => {});
         })
         .catch(() => {
           setIsPlaying(false);
@@ -240,7 +243,7 @@ export function useClipPlayback({
       absTimeRef.current = t;
       setAbsTime(t);
       const bg = bgVideoRef.current;
-      if (bg && layout === 'blur') {
+      if (bg && backgroundRef.current) {
         if (bg.paused) {
           bg.muted = true;
           bg.play().catch(() => {});
@@ -252,7 +255,7 @@ export function useClipPlayback({
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [isPlaying, clipStart, clipEnd, layout]);
+  }, [isPlaying, clipStart, clipEnd]);
 
   return {
     videoRef,

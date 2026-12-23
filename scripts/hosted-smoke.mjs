@@ -424,7 +424,7 @@ async function checkByteRangeHls() {
 }
 
 async function checkHostedBrowser() {
-  await check('deployed preview page runs live auto-clip in a browser', async () => {
+  await check('deployed preview page runs live auto-clip and saves a progressive MP4', async () => {
     return checkHostedBrowserPage({
       baseUrl,
       buildId,

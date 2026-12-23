@@ -1,5 +1,9 @@
 export type CaptionStyleId = 'punch' | 'clean' | 'flare';
-export type FrameLayout = 'crop' | 'blur';
+export type AspectRatioId = '9:16' | '4:5' | '1:1' | '16:9';
+export type FrameLayout = 'crop' | 'fit';
+export type BackdropStyle = 'blur' | 'color' | 'pattern';
+export type BackdropColorId = 'ink' | 'navy' | 'plum' | 'lime' | 'coral' | 'cream';
+export type BackdropPatternId = 'stripes' | 'dots' | 'grid' | 'checker';
 export type SourceKind = 'demo' | 'upload';
 export type LiveSessionStatus = 'connecting' | 'live' | 'ended' | 'error';
 
@@ -127,19 +131,23 @@ export interface ExportRequest {
   uploadId?: string;
   start: number;
   end: number;
+  aspectRatio: AspectRatioId;
   layout: FrameLayout;
   focusX: number;
+  /** Style for the area outside the video when layout is fit. */
+  backdrop: BackdropStyle;
+  backdropColor: BackdropColorId;
+  backdropPattern: BackdropPatternId;
   captions: boolean;
   captionStyle: CaptionStyleId;
   /** Absolute stream times. The server clips them to the chosen range. */
   cues: Cue[];
   title: string;
+  /** Text shown at the top of the clip. Empty means no title header. */
+  header?: string;
   /** Source video URL, used by the browser export in the hosted preview. */
   videoUrl?: string;
-  /** Top header text on the clip. Defaults to "CLUTCH / HIGHLIGHT NN". */
-  header?: string;
   rank: number;
-  score: number;
 }
 
 export interface WordTimestamp {
@@ -151,5 +159,5 @@ export interface WordTimestamp {
 }
 
 export const MIN_CLIP_SECONDS = 5;
-export const MAX_CLIP_SECONDS = 45;
+export const MAX_CLIP_SECONDS = 120;
 export const MAX_STREAM_SECONDS = 3600;

@@ -19,6 +19,8 @@ import {
   isAbortError,
   uploadStream,
 } from '@/lib/client/api';
+import type { VodRange } from '@/lib/vod';
+import { importVodOnServer, resolveVodLink } from '@/lib/client/vod-import';
 import { setActiveHostedClipId } from '@/lib/client/hosted-clip-store';
 import { clipEditsKeyForUpload, deleteClipEdits } from '@/lib/client/clip-edits';
 import {
@@ -280,6 +282,165 @@ export function useStreamImport({
     [finishImport, persistUpload],
   );
 
+  const startVodLink = useCallback(
+    async (rawUrl: string, range: VodRange | null = null) => {
+      if (controllerRef.current) return;
+      const controller = new AbortController();
+      controllerRef.current = controller;
+      const uploadId = crypto.randomUUID();
+      let uploadedId: string | undefined;
+      let displayName = 'VOD link';
+      setUploadState({ phase: 'uploading', progress: 0, fileName: displayName, vod: true });
+
+      try {
+        const mode = await getRuntimeMode();
+        if (controller.signal.aborted) return;
+
+        if (mode === 'workers') {
+          setUploadState((previous) =>
+            previous.phase === 'uploading'
+              ? { ...previous, local: true, fileName: displayName, vod: true }
+              : previous,
+          );
+          const resolved = await resolveVodLink(rawUrl, range, controller.signal);
+          if (controller.signal.aborted) return;
+          displayName = resolved.title || 'Linked VOD';
+          setUploadState({
+            phase: 'uploading',
+            progress: 0.02,
+            fileName: displayName,
+            local: true,
+            vod: true,
+          });
+          const { downloadHostedVod } = await import('@/lib/client/vod-import');
+          const downloaded = await downloadHostedVod(resolved, controller.signal, (progress) => {
+            if (controllerRef.current === controller && !controller.signal.aborted) {
+              setUploadState((previous) =>
+                previous.phase === 'uploading'
+                  ? {
+                      ...previous,
+                      progress: Math.max(0.02, Math.min(0.95, 0.02 + progress * 0.93)),
+                    }
+                  : previous,
+              );
+            }
+          });
+          if (controller.signal.aborted) return;
+          const { blob, analysis: streamAnalysis } = downloaded;
+          setUploadState({
+            phase: 'uploading',
+            progress: 1,
+            fileName: displayName,
+            local: true,
+            vod: true,
+          });
+          const { analyzeHostedClip, readBrowserVideoDuration } = await import(
+            '@/lib/client/browser-media'
+          );
+          const probedDuration = await readBrowserVideoDuration(blob);
+          if (controller.signal.aborted) return;
+          if (probedDuration < MIN_UPLOAD_SECONDS) {
+            throw new Error('That VOD is too short. Use a VOD of at least 8 seconds.');
+          }
+          if (probedDuration > MAX_STREAM_SECONDS + 3) {
+            throw new Error(
+              'That VOD is longer than 60 minutes. Choose a start time and a length of 60 minutes or less.',
+            );
+          }
+          setUploadState({
+            phase: 'analyzing',
+            progress: 1,
+            fileName: displayName,
+            local: true,
+            vod: true,
+          });
+          const analysis = streamAnalysis ?? (await analyzeHostedClip(blob, probedDuration));
+          if (controller.signal.aborted) return;
+          const record: StoredUpload = {
+            uploadId,
+            title: displayName,
+            duration: analysis.duration,
+            blob,
+            analysis,
+            createdAt: Date.now(),
+          };
+          const saved = await persistUpload(record);
+          if (controller.signal.aborted) {
+            if (saved) void removeSavedUpload(uploadId).catch(() => {});
+            return;
+          }
+          finishImport(record, blob, saved);
+          return;
+        }
+
+        // Node server: download the VOD, analyze it with FFmpeg, then load a
+        // browser copy for preview and reload support.
+        const uploaded = await importVodOnServer(rawUrl, range, controller.signal);
+        uploadedId = uploaded.uploadId;
+        if (controller.signal.aborted) {
+          discardUpload(uploadedId);
+          return;
+        }
+        displayName = uploaded.title || displayName;
+        setUploadState({
+          phase: 'analyzing',
+          progress: 1,
+          fileName: displayName,
+          vod: true,
+        });
+        const analysis = await analyzeUpload(uploadedId, controller.signal);
+        if (controller.signal.aborted) {
+          discardUpload(uploadedId);
+          return;
+        }
+        let blob: Blob;
+        try {
+          const response = await fetch(
+            `/api/upload?id=${encodeURIComponent(uploadedId)}`,
+            { cache: 'no-store', signal: controller.signal },
+          );
+          if (!response.ok) throw new Error('load failed');
+          blob = await response.blob();
+        } catch (error) {
+          if (controller.signal.aborted || isAbortError(error)) throw error;
+          throw new Error('The VOD was analyzed, but its video could not be loaded for preview.');
+        }
+        if (controller.signal.aborted) {
+          discardUpload(uploadedId);
+          return;
+        }
+        const record: StoredUpload = {
+          uploadId: uploaded.uploadId,
+          title: displayName,
+          duration: analysis.duration,
+          blob,
+          analysis,
+          createdAt: Date.now(),
+        };
+        const saved = await persistUpload(record);
+        if (controller.signal.aborted) {
+          discardUpload(uploadedId);
+          if (saved) void removeSavedUpload(uploadedId).catch(() => {});
+          return;
+        }
+        finishImport(record, blob, saved);
+      } catch (error) {
+        if (uploadedId) discardUpload(uploadedId);
+        if (controller.signal.aborted || isAbortError(error)) return;
+        setUploadState({
+          phase: 'error',
+          progress: 0,
+          fileName: displayName,
+          vod: true,
+          error: errorMessage(error, 'Could not check that VOD link. Try again.'),
+        });
+      } finally {
+        if (controllerRef.current === controller) controllerRef.current = null;
+      }
+    },
+    [finishImport, persistUpload],
+  );
+
   /** Cancels an active import or closes a finished error dialog. */
   const closeUpload = useCallback(() => {
     controllerRef.current?.abort();
@@ -391,6 +552,7 @@ export function useStreamImport({
     uploadState,
     savedUploads,
     startUpload,
+    startVodLink,
     closeUpload,
     leaveUpload,
     openSavedUpload,

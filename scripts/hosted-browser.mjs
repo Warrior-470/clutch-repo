@@ -2,8 +2,10 @@
  * Runs the deployed preview in headless Chromium.
  *
  * The page itself starts a live stream with auto-clip on. Then the check opens
- * the auto clip in the page's own preview player. It also compares the build
- * id in the deployed page with the local source, so a stale preview fails.
+ * the auto clip in the page's own preview player. It also reads the saved clip
+ * from IndexedDB and checks the MP4 layout, duration, and visible frames. It
+ * compares the build id in the deployed page with the local source, so a stale
+ * preview fails.
  */
 import { ensureHostedBrowser, launchHeadlessChromium } from './setup-hosted-browser.mjs';
 
@@ -147,6 +149,307 @@ async function expectPreviewClip(page) {
   if (!clip.audioDecoded) throw new Error('The auto clip preview has no decoded audio in the browser.');
   if (!clip.played) throw new Error('The auto clip preview did not play in the browser.');
   return clip;
+}
+
+function readMp4Boxes(bytes, start, end) {
+  const boxes = [];
+  let offset = start;
+  while (offset + 8 <= end) {
+    let size = bytes.readUInt32BE(offset);
+    const type = bytes.toString('latin1', offset + 4, offset + 8);
+    let header = 8;
+    if (size === 1) {
+      if (offset + 16 > end) break;
+      size = Number(bytes.readBigUInt64BE(offset + 8));
+      header = 16;
+    } else if (size === 0) {
+      size = end - offset;
+    }
+    if (size < header || offset + size > end) {
+      throw new Error(`Saved clip MP4 box ${type} has an invalid size.`);
+    }
+    boxes.push({ type, start: offset, bodyStart: offset + header, end: offset + size });
+    offset += size;
+  }
+  if (offset !== end) throw new Error('Saved clip MP4 has trailing or truncated box data.');
+  return boxes;
+}
+
+function readMvhdDuration(bytes, box) {
+  const version = bytes[box.bodyStart];
+  const timescale = bytes.readUInt32BE(box.bodyStart + (version === 1 ? 20 : 12));
+  const duration =
+    version === 1
+      ? Number(bytes.readBigUInt64BE(box.bodyStart + 24))
+      : bytes.readUInt32BE(box.bodyStart + 16);
+  return { timescale, duration, seconds: timescale > 0 ? duration / timescale : Number.NaN };
+}
+
+function readTkhdDuration(bytes, box) {
+  const version = bytes[box.bodyStart];
+  return version === 1
+    ? Number(bytes.readBigUInt64BE(box.bodyStart + 28))
+    : bytes.readUInt32BE(box.bodyStart + 20);
+}
+
+function readMdhdDuration(bytes, box) {
+  const version = bytes[box.bodyStart];
+  const timescale = bytes.readUInt32BE(box.bodyStart + (version === 1 ? 20 : 12));
+  const duration =
+    version === 1
+      ? Number(bytes.readBigUInt64BE(box.bodyStart + 24))
+      : bytes.readUInt32BE(box.bodyStart + 16);
+  return { timescale, duration, seconds: timescale > 0 ? duration / timescale : Number.NaN };
+}
+
+/**
+ * Checks that a saved clip is a normal progressive MP4 with a real duration.
+ * Fragmented files with 24-hour headers and black clips fail this check.
+ */
+export function validateProgressiveMp4(input, expectedSeconds) {
+  const bytes = Buffer.isBuffer(input) ? input : Buffer.from(input);
+  const topLevel = readMp4Boxes(bytes, 0, bytes.length);
+  const types = topLevel.map((box) => box.type);
+  const layoutBoxes = topLevel.filter((box) => box.type !== 'free' && box.type !== 'skip');
+  const layoutTypes = layoutBoxes.map((box) => box.type);
+  if (layoutTypes.join(',') !== 'ftyp,moov,mdat') {
+    throw new Error(
+      `Saved clip is not a progressive MP4: top-level boxes are ${types.join(', ') || 'none'}; expected ftyp, moov, mdat with moov before mdat.`,
+    );
+  }
+  const moov = layoutBoxes[1];
+  const mdat = layoutBoxes[2];
+  if (mdat.end - mdat.bodyStart <= 0) throw new Error('Saved clip has an empty mdat box.');
+  const moovChildren = readMp4Boxes(bytes, moov.bodyStart, moov.end);
+  if (moovChildren.some((box) => box.type === 'mvex')) {
+    throw new Error('Saved clip is fragmented MP4: moov contains mvex.');
+  }
+  const mvhd = moovChildren.find((box) => box.type === 'mvhd');
+  if (!mvhd) throw new Error('Saved clip has no movie header (mvhd).');
+  const movie = readMvhdDuration(bytes, mvhd);
+  if (!Number.isFinite(movie.seconds) || movie.timescale <= 0) {
+    throw new Error('Saved clip has an invalid movie duration.');
+  }
+  const minSeconds = Math.max(1, expectedSeconds - 1);
+  const maxSeconds = expectedSeconds + 3;
+  if (movie.seconds < minSeconds || movie.seconds > maxSeconds) {
+    throw new Error(
+      `Saved clip duration is ${movie.seconds.toFixed(3)}s; expected ${minSeconds}-${maxSeconds}s for a ${expectedSeconds}s window.`,
+    );
+  }
+  const tracks = moovChildren.filter((box) => box.type === 'trak');
+  if (tracks.length === 0) throw new Error('Saved clip has no tracks.');
+  for (const trak of tracks) {
+    const trakChildren = readMp4Boxes(bytes, trak.bodyStart, trak.end);
+    const tkhd = trakChildren.find((box) => box.type === 'tkhd');
+    if (!tkhd) throw new Error('Saved clip track has no tkhd header.');
+    const tkhdSeconds = readTkhdDuration(bytes, tkhd) / movie.timescale;
+    if (!Number.isFinite(tkhdSeconds) || tkhdSeconds < minSeconds || tkhdSeconds > maxSeconds) {
+      throw new Error(
+        `Saved clip track header duration is ${tkhdSeconds.toFixed(3)}s; expected ${minSeconds}-${maxSeconds}s.`,
+      );
+    }
+    const mdia = trakChildren.find((box) => box.type === 'mdia');
+    const mdiaChildren = mdia ? readMp4Boxes(bytes, mdia.bodyStart, mdia.end) : [];
+    const mdhd = mdiaChildren.find((box) => box.type === 'mdhd');
+    if (!mdhd) throw new Error('Saved clip track has no media header (mdhd).');
+    const media = readMdhdDuration(bytes, mdhd);
+    if (
+      !Number.isFinite(media.seconds) ||
+      media.timescale <= 0 ||
+      media.seconds < minSeconds ||
+      media.seconds > maxSeconds
+    ) {
+      throw new Error(
+        `Saved clip media duration is ${media.seconds.toFixed(3)}s; expected ${minSeconds}-${maxSeconds}s.`,
+      );
+    }
+    const minf = mdiaChildren.find((box) => box.type === 'minf');
+    const minfChildren = minf ? readMp4Boxes(bytes, minf.bodyStart, minf.end) : [];
+    const stbl = minfChildren.find((box) => box.type === 'stbl');
+    if (!stbl) throw new Error('Saved clip track has no sample table.');
+    const stblTypes = new Set(
+      readMp4Boxes(bytes, stbl.bodyStart, stbl.end).map((box) => box.type),
+    );
+    for (const required of ['stsd', 'stts', 'stsc', 'stsz']) {
+      if (!stblTypes.has(required)) {
+        throw new Error(`Saved clip sample table is missing ${required}.`);
+      }
+    }
+    if (!stblTypes.has('stco') && !stblTypes.has('co64')) {
+      throw new Error('Saved clip sample table is missing chunk offsets.');
+    }
+  }
+  return { durationSeconds: movie.seconds, boxes: layoutTypes, tracks: tracks.length };
+}
+
+async function readSavedHostedClip(page) {
+  const saved = await page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('clutch-hosted-clips', 1);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error || new Error('Could not open saved clips.'));
+    });
+    try {
+      const records = await new Promise((resolve, reject) => {
+        const tx = db.transaction('clips', 'readonly');
+        const request = tx.objectStore('clips').getAll();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error || new Error('Could not read saved clips.'));
+      });
+      const latest = records
+        .filter((record) => record && record.blob instanceof Blob)
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))[0];
+      if (!latest) throw new Error('No saved hosted clip was found in IndexedDB.');
+      const bytes = new Uint8Array(await latest.blob.arrayBuffer());
+      let binary = '';
+      const step = 0x8000;
+      for (let i = 0; i < bytes.length; i += step) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + step));
+      }
+      return {
+        title: latest.title || '',
+        duration: latest.duration,
+        size: latest.blob.size,
+        createdAt: latest.createdAt,
+        base64: btoa(binary),
+      };
+    } finally {
+      db.close();
+    }
+  });
+  const bytes = Buffer.from(saved.base64, 'base64');
+  delete saved.base64;
+  return { ...saved, bytes };
+}
+
+async function sampleSavedClipFrames(page) {
+  return page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('clutch-hosted-clips', 1);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error || new Error('Could not open saved clips.'));
+    });
+    try {
+      const records = await new Promise((resolve, reject) => {
+        const tx = db.transaction('clips', 'readonly');
+        const request = tx.objectStore('clips').getAll();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error || new Error('Could not read saved clips.'));
+      });
+      const latest = records
+        .filter((record) => record && record.blob instanceof Blob)
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))[0];
+      if (!latest) throw new Error('No saved hosted clip was found in IndexedDB.');
+      const url = URL.createObjectURL(latest.blob);
+      const video = document.createElement('video');
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = 'auto';
+      video.style.cssText =
+        'position:fixed;left:-9999px;top:0;width:160px;height:90px;opacity:0;pointer-events:none';
+      document.body.appendChild(video);
+      try {
+        video.src = url;
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error('Saved clip video metadata timed out.')),
+            10000,
+          );
+          video.onloadedmetadata = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          video.onerror = () => {
+            clearTimeout(timer);
+            reject(new Error('Saved clip video failed to load in the browser.'));
+          };
+        });
+        const duration = video.duration;
+        const canvas = document.createElement('canvas');
+        canvas.width = 160;
+        canvas.height = 90;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) throw new Error('Could not create a canvas to check saved clip frames.');
+        const frames = [];
+        for (const fraction of [0.1, 0.3, 0.5, 0.7, 0.9]) {
+          const target = Math.min(
+            Math.max(0.05, duration * fraction),
+            Math.max(0.05, duration - 0.1),
+          );
+          await new Promise((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              video.removeEventListener('seeked', finish);
+              resolve();
+            };
+            video.addEventListener('seeked', finish);
+            video.currentTime = target;
+            setTimeout(finish, 3000);
+          });
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          if (video.readyState < 2) {
+            throw new Error('Saved clip video did not decode a frame.');
+          }
+          ctx.drawImage(video, 0, 0, 160, 90);
+          const pixels = ctx.getImageData(0, 0, 160, 90).data;
+          let sum = 0;
+          let nonBlack = 0;
+          let count = 0;
+          for (let i = 0; i < pixels.length; i += 4) {
+            const luminance = (pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3;
+            sum += luminance;
+            if (luminance > 8) nonBlack += 1;
+            count += 1;
+          }
+          frames.push({
+            time: Number(target.toFixed(2)),
+            average: Number((sum / count).toFixed(1)),
+            nonBlackPercent: Number(((nonBlack / count) * 100).toFixed(1)),
+          });
+        }
+        return { duration, frames };
+      } finally {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+        video.remove();
+        URL.revokeObjectURL(url);
+      }
+    } finally {
+      db.close();
+    }
+  });
+}
+
+export async function expectSavedClipMp4(page, expectedSeconds) {
+  const saved = await readSavedHostedClip(page);
+  const layout = validateProgressiveMp4(saved.bytes, expectedSeconds);
+  const sampled = await sampleSavedClipFrames(page);
+  const minSeconds = Math.max(1, expectedSeconds - 1);
+  const maxSeconds = expectedSeconds + 3;
+  if (
+    !Number.isFinite(sampled.duration) ||
+    sampled.duration < minSeconds ||
+    sampled.duration > maxSeconds
+  ) {
+    throw new Error(
+      `Saved clip browser duration is ${Number.isFinite(sampled.duration) ? sampled.duration.toFixed(3) : sampled.duration}s; expected ${minSeconds}-${maxSeconds}s.`,
+    );
+  }
+  const visibleFrames = sampled.frames.filter(
+    (frame) => frame.average >= 8 && frame.nonBlackPercent >= 5,
+  );
+  if (visibleFrames.length < 3) {
+    throw new Error(
+      `Saved clip looks black: ${visibleFrames.length}/${sampled.frames.length} sampled frames have visible picture (${sampled.frames
+        .map((frame) => `${frame.time}s avg ${frame.average}`)
+        .join(', ')}).`,
+    );
+  }
+  return `${layout.boxes.join('/')}, ${layout.durationSeconds.toFixed(3)}s, ${visibleFrames.length}/${sampled.frames.length} visible frames`;
 }
 
 export async function checkHostedBrowserPage({
@@ -363,8 +666,9 @@ export async function checkHostedBrowserPage({
     await startLiveInPage(page, { liveUrl, twitchChannel, windowSeconds });
     await waitForAutoClip(page, timeoutMs, pageErrors, failedAssets);
     const clip = await expectPreviewClip(page);
+    const savedClip = await expectSavedClipMp4(page, windowSeconds);
     assertNoPageErrors(pageErrors, failedAssets);
-    return `build ${buildId}, repeat load ${repeatStatic.length} static assets from cache and demo video reused with 0 requests, no health request, ${clip.width}x${clip.height}, ${clip.duration}s clip in the deployed page, audio and video play`;
+    return `build ${buildId}, repeat load ${repeatStatic.length} static assets from cache and demo video reused with 0 requests, no health request, ${clip.width}x${clip.height}, ${clip.duration}s clip in the deployed page, audio and video play, saved MP4 ${savedClip}`;
   } finally {
     onPreviewRequests({
       total: previewRequestIds.size,

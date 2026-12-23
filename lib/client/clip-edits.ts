@@ -1,9 +1,15 @@
 'use client';
 
 import { CAPTION_STYLE_IDS } from '@/lib/captions';
+import { resolveFrameSettings } from '@/lib/frames';
+import { HEADER_MAX_CHARS } from '@/lib/header';
 import {
   MAX_CLIP_SECONDS,
   MIN_CLIP_SECONDS,
+  type AspectRatioId,
+  type BackdropColorId,
+  type BackdropPatternId,
+  type BackdropStyle,
   type CaptionStyleId,
   type FrameLayout,
 } from '@/lib/types';
@@ -19,11 +25,16 @@ export interface ClipTrim {
 
 export interface ClipEdits {
   titles: Record<string, string>;
+  /** Per-moment title header text. Empty text hides the header. */
   headers: Record<string, string>;
   trims: Record<string, ClipTrim>;
   styleId: CaptionStyleId;
+  aspectRatio: AspectRatioId;
   layout: FrameLayout;
   focusX: number;
+  backdrop: BackdropStyle;
+  backdropColor: BackdropColorId;
+  backdropPattern: BackdropPatternId;
   captionsOn: boolean;
   selectedId?: string;
 }
@@ -69,17 +80,17 @@ function sanitizeClipEdits(value: unknown): ClipEdits {
   const styleId: CaptionStyleId = CAPTION_STYLE_IDS.includes(rawStyle as CaptionStyleId)
     ? (rawStyle as CaptionStyleId)
     : 'punch';
-  const layout: FrameLayout = record.layout === 'blur' ? 'blur' : 'crop';
+  const frame = resolveFrameSettings(record);
   const rawFocus = Number(record.focusX);
   const focusX = Number.isFinite(rawFocus) ? Math.min(1, Math.max(0, rawFocus)) : 0.5;
   const selectedId =
     typeof record.selectedId === 'string' && record.selectedId ? record.selectedId : undefined;
   return {
     titles: sanitizeTextMap(record.titles, 64),
-    headers: sanitizeTextMap(record.headers, 32),
+    headers: sanitizeTextMap(record.headers, HEADER_MAX_CHARS),
     trims: sanitizeTrims(record.trims),
     styleId,
-    layout,
+    ...frame,
     focusX,
     captionsOn: typeof record.captionsOn === 'boolean' ? record.captionsOn : true,
     selectedId,

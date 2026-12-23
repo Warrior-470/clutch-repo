@@ -101,11 +101,6 @@ export function clampNumber(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-/** Default top header text for a clip at the given rank. */
-export function defaultClipHeader(rank: number): string {
-  return `CLUTCH / HIGHLIGHT ${String(Math.max(1, Math.round(rank))).padStart(2, '0')}`;
-}
-
 export function slugifyTitle(title: string): string {
   const slug = title
     .normalize('NFKD')

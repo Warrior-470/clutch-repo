@@ -12,14 +12,16 @@ import {
 import { readUpload } from '@/lib/server/uploads';
 import { isWorkersRuntime } from '@/lib/server/runtime';
 import { buildAss } from '@/lib/server/ass';
+import { normalizeHeader } from '@/lib/header';
+import { writeBackdropPng } from '@/lib/server/backdrop';
 import { clampNumber, slugifyTitle } from '@/lib/captions';
+import { planFrameExport } from '@/lib/frames';
 import {
   MAX_CLIP_SECONDS,
   MIN_CLIP_SECONDS,
   type CaptionStyleId,
   type Cue,
   type ExportRequest,
-  type FrameLayout,
   type SourceKind,
 } from '@/lib/types';
 
@@ -27,8 +29,6 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
 
-const OUT_W = 1080;
-const OUT_H = 1920;
 const FPS = 30;
 
 function jsonError(message: string, status: number): Response {
@@ -110,7 +110,18 @@ export async function POST(req: NextRequest) {
   }
   const duration = Number(span.toFixed(3));
 
-  const layout: FrameLayout = request.layout === 'blur' ? 'blur' : 'crop';
+  const plan = planFrameExport(request);
+  const {
+    layout,
+    backdrop: backdropStyle,
+    backdropColor,
+    backdropPattern,
+    width: OUT_W,
+    height: OUT_H,
+    scale,
+    captionBottomPct,
+    backdropMode,
+  } = plan;
   const rawFocus = Number(request.focusX);
   const focusX = clampNumber(Number.isFinite(rawFocus) ? rawFocus : 0.5, 0, 1);
   const styleId: CaptionStyleId =
@@ -119,20 +130,18 @@ export async function POST(req: NextRequest) {
       : 'punch';
   const cues = cleanCues(request.cues);
   const wantCaptions = request.captions === true && cues.length > 0;
+  const header = normalizeHeader(request.header);
   const rank = clampNumber(Math.round(Number(request.rank) || 1), 1, 99);
-  const score = clampNumber(Math.round(Number(request.score) || 0), 0, 99);
-  const header =
-    typeof request.header === 'string'
-      ? request.header.replace(/\s+/g, ' ').trim().slice(0, 32)
-      : undefined;
 
   const workDir = await mkdtemp(path.join(os.tmpdir(), 'clutch-export-'));
+  const useImageBackdrop = backdropMode === 'color' || backdropMode === 'pattern';
 
   try {
     const filters: string[] = [];
     const s = duration.toFixed(3);
     const st = start.toFixed(3);
     const en = end.toFixed(3);
+    let backdropPath = '';
 
     if (layout === 'crop') {
       filters.push(
@@ -141,7 +150,7 @@ export async function POST(req: NextRequest) {
           `crop=${OUT_W}:${OUT_H}:(iw-${OUT_W})*${focusX.toFixed(4)}:(ih-${OUT_H})/2,` +
           `setsar=1,format=yuv420p[vbase]`,
       );
-    } else {
+    } else if (backdropMode === 'blur') {
       filters.push(
         `[0:v]trim=start=${st}:end=${en},setpts=PTS-STARTPTS,fps=${FPS},split=2[bgsrc][fgsrc]`,
       );
@@ -153,9 +162,18 @@ export async function POST(req: NextRequest) {
         `[fgsrc]scale=${OUT_W}:${OUT_H}:force_original_aspect_ratio=decrease:force_divisible_by=2[fg]`,
       );
       filters.push(`[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,setsar=1,format=yuv420p[vbase]`);
+    } else {
+      backdropPath = path.join(workDir, 'backdrop.png');
+      await writeBackdropPng(backdropPath, OUT_W, OUT_H, backdropColor, backdropStyle, backdropPattern);
+      filters.push(
+        `[0:v]trim=start=${st}:end=${en},setpts=PTS-STARTPTS,fps=${FPS},` +
+          `scale=${OUT_W}:${OUT_H}:force_original_aspect_ratio=decrease:force_divisible_by=2[fg]`,
+      );
+      filters.push(`[2:v]scale=${OUT_W}:${OUT_H},setsar=1,format=yuv420p[bg]`);
+      filters.push(`[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,setsar=1,format=yuv420p[vbase]`);
     }
 
-    if (wantCaptions) {
+    if (wantCaptions || header) {
       const fontsOut = path.join(workDir, 'fonts');
       await mkdir(fontsOut, { recursive: true });
       await Promise.all(
@@ -163,7 +181,17 @@ export async function POST(req: NextRequest) {
           copyFile(path.join(FONTS_DIR, file), path.join(fontsOut, file)),
         ),
       );
-      const ass = buildAss({ clipStart: start, clipEnd: end, cues, styleId, rank, score, header });
+      const ass = buildAss({
+        clipStart: start,
+        clipEnd: end,
+        cues,
+        styleId,
+        width: OUT_W,
+        height: OUT_H,
+        scale,
+        bottomPct: captionBottomPct,
+        header,
+      });
       await writeFile(path.join(workDir, 'captions.ass'), ass, 'utf8');
       filters.push(`[vbase]ass=captions.ass:fontsdir=fonts[v]`);
     } else {
@@ -195,6 +223,9 @@ export async function POST(req: NextRequest) {
         s,
         '-i',
         'anullsrc=channel_layout=stereo:sample_rate=48000',
+        ...(useImageBackdrop
+          ? ['-loop', '1', '-framerate', String(FPS), '-i', backdropPath]
+          : []),
         '-filter_complex',
         filters.join(';'),
         '-map',

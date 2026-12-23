@@ -9,11 +9,20 @@ import {
   type MouseEvent,
   type ReactNode,
 } from 'react';
-import { Check, CircleAlert, Download, Film, LoaderCircle, Radio, Trash2, Upload, X } from 'lucide-react';
+import { Check, CircleAlert, Download, Film, Link2, LoaderCircle, Radio, Search, Trash2, Upload, X } from 'lucide-react';
 import { formatBytes, formatSeconds, formatTime } from '@/lib/captions';
 import { formatLiveWindow, LIVE_WINDOW_OPTIONS } from '@/lib/live';
-import { MAX_BROWSER_UPLOAD_MB, UPLOAD_FORMAT_ERROR, UPLOAD_LIMIT_HINT } from '@/lib/upload';
+import {
+  MAX_BROWSER_UPLOAD_MB,
+  MAX_HOSTED_VOD_MB,
+  MAX_UPLOAD_MB,
+  UPLOAD_FORMAT_ERROR,
+  UPLOAD_LIMIT_HINT,
+} from '@/lib/upload';
+import { normalizeVodRange, type VodRange } from '@/lib/vod';
+import { ASPECT_RATIOS, DEFAULT_ASPECT_RATIO } from '@/lib/frames';
 import type { ExportUiState, UploadUiState } from '@/lib/client/ui-state';
+import { PublishPanel } from './PublishPanel';
 
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), video[controls], [tabindex]:not([tabindex="-1"])';
@@ -50,7 +59,7 @@ interface ModalShellProps {
  * Shared dialog shell: moves focus inside, traps Tab, closes on Escape and
  * optional backdrop click. The page behind it is made inert by the parent.
  */
-function ModalShell({
+export function ModalShell({
   labelledBy,
   role = 'dialog',
   className,
@@ -146,9 +155,15 @@ export function UploadModal({ state, onClose, onRetry }: UploadModalProps) {
 
   const percent = Math.round(state.progress * 100);
   const local = Boolean(state.local);
-  const limitHint = local
-    ? `MP4 · MOV · M4V · WebM · MKV · up to ${MAX_BROWSER_UPLOAD_MB} MB`
-    : UPLOAD_LIMIT_HINT;
+  const vod = Boolean(state.vod);
+  const indeterminate = uploading && vod && state.progress <= 0;
+  const limitHint = vod
+    ? local
+      ? `Twitch VOD · direct links · up to ${MAX_HOSTED_VOD_MB} MB`
+      : `Twitch VOD · direct links · up to ${MAX_UPLOAD_MB} MB`
+    : local
+      ? `MP4 · MOV · M4V · WebM · MKV · up to ${MAX_BROWSER_UPLOAD_MB} MB`
+      : UPLOAD_LIMIT_HINT;
 
   return (
     <ModalShell
@@ -161,7 +176,13 @@ export function UploadModal({ state, onClose, onRetry }: UploadModalProps) {
     >
       <div className="modal-top">
         <span className={`modal-icon${failed ? ' is-error' : ''}`}>
-          {failed ? <CircleAlert size={23} aria-hidden="true" /> : <Upload size={23} aria-hidden="true" />}
+          {failed ? (
+            <CircleAlert size={23} aria-hidden="true" />
+          ) : vod ? (
+            <Link2 size={23} aria-hidden="true" />
+          ) : (
+            <Upload size={23} aria-hidden="true" />
+          )}
         </span>
         <button
           type="button"
@@ -175,17 +196,18 @@ export function UploadModal({ state, onClose, onRetry }: UploadModalProps) {
 
       {failed ? (
         <>
-          <span className="modal-kicker">Import failed</span>
+          <span className="modal-kicker">{vod ? 'VOD check failed' : 'Import failed'}</span>
           <h2 className="modal-title" id="upload-modal-title">
-            That stream didn&apos;t make it in.
+            {vod ? 'That VOD link didn\u0027t work.' : 'That stream didn\u0027t make it in.'}
           </h2>
           <p className="modal-copy">
-            {state.fileName ? <b>{state.fileName}</b> : 'The file'} could not be imported.{' '}
+            {state.fileName ? <b>{state.fileName}</b> : vod ? 'That link' : 'The file'}{' '}
+            {vod ? 'could not be checked.' : 'could not be imported.'}{' '}
             {state.error || UPLOAD_FORMAT_ERROR}
           </p>
           <div className="modal-actions">
             <button type="button" className="btn btn-primary" onClick={onRetry}>
-              Choose another file
+              {vod ? 'Try another link' : 'Choose another file'}
             </button>
             <button type="button" className="btn btn-quiet" onClick={onClose}>
               Close
@@ -194,19 +216,27 @@ export function UploadModal({ state, onClose, onRetry }: UploadModalProps) {
         </>
       ) : (
         <>
-          <span className="modal-kicker">Import stream</span>
+          <span className="modal-kicker">{vod ? 'Check VOD link' : 'Import stream'}</span>
           <h2 className="modal-title" id="upload-modal-title">
             {uploading
-              ? local
-                ? 'Reading your file.'
-                : 'Sending your stream up.'
+              ? vod
+                ? local
+                  ? 'Fetching your VOD in the browser.'
+                  : 'Fetching your VOD.'
+                : local
+                  ? 'Reading your file.'
+                  : 'Sending your stream up.'
               : 'Finding the good parts.'}
           </h2>
           <p className="modal-copy">
             {uploading
-              ? local
-                ? 'Keep this tab open while Clutch reads the file. It stays in this browser for next time.'
-                : 'Keep this tab open while the file uploads. Big VODs can take a moment.'
+              ? vod
+                ? local
+                  ? 'Keep this tab open while Clutch downloads the VOD and prepares it in this browser. Long VODs can take a moment.'
+                  : 'Keep this tab open while Clutch downloads the VOD and reads it. Long VODs can take a moment.'
+                : local
+                  ? 'Keep this tab open while Clutch reads the file. It stays in this browser for next time.'
+                  : 'Keep this tab open while the file uploads. Big VODs can take a moment.'
               : 'Clutch is reading the audio and scoring every stretch of the stream. Long streams can take a minute.'}
           </p>
 
@@ -214,19 +244,27 @@ export function UploadModal({ state, onClose, onRetry }: UploadModalProps) {
             <div
               className="progress-track"
               role="progressbar"
-              aria-label="Import progress"
+              aria-label={vod ? 'VOD link progress' : 'Import progress'}
               aria-valuemin={0}
               aria-valuemax={100}
-              aria-valuenow={uploading ? percent : undefined}
+              aria-valuenow={uploading && !indeterminate ? percent : undefined}
             >
               <span
-                className={uploading ? '' : 'is-indeterminate'}
-                style={uploading ? { width: `${Math.max(5, percent)}%` } : undefined}
+                className={uploading && !indeterminate ? '' : 'is-indeterminate'}
+                style={uploading && !indeterminate ? { width: `${Math.max(5, percent)}%` } : undefined}
               />
             </div>
             <div className="progress-meta">
               <span>
-                {uploading ? (local ? `Reading file ${percent}%` : `Uploading ${percent}%`) : 'Analyzing audio…'}
+                {uploading
+                  ? vod
+                    ? percent > 0 && !indeterminate
+                      ? `Downloading VOD ${percent}%`
+                      : 'Downloading VOD…'
+                    : local
+                      ? `Reading file ${percent}%`
+                      : `Uploading ${percent}%`
+                  : 'Analyzing audio…'}
               </span>
               <span>{uploading ? limitHint : `${formatTime(elapsed)} elapsed`}</span>
             </div>
@@ -462,6 +500,185 @@ export function LiveModal({
 }
 
 /* ------------------------------------------------------------------ */
+/* VOD link modal                                                      */
+/* ------------------------------------------------------------------ */
+
+export interface VodDraft {
+  url: string;
+  start: string;
+  length: string;
+}
+
+interface VodModalProps {
+  open: boolean;
+  initialDraft?: VodDraft;
+  onCheck: (url: string, range: VodRange | null, draft: VodDraft) => void;
+  onClose: () => void;
+}
+
+export function VodModal({ open, initialDraft, onCheck, onClose }: VodModalProps) {
+  const initialUrl = initialDraft?.url ?? '';
+  const initialStart = initialDraft?.start ?? '';
+  const initialLength = initialDraft?.length ?? '';
+  const [url, setUrl] = useState(initialUrl);
+  const [start, setStart] = useState(initialStart);
+  const [length, setLength] = useState(initialLength);
+  const [fieldError, setFieldError] = useState('');
+
+  useEffect(() => {
+    if (open) {
+      setUrl(initialUrl);
+      setStart(initialStart);
+      setLength(initialLength);
+      setFieldError('');
+    }
+  }, [open, initialUrl, initialStart, initialLength]);
+
+  if (!open) return null;
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    const checked = normalizeVodRange(start, length);
+    if (!checked.ok) {
+      setFieldError(checked.error);
+      return;
+    }
+    setFieldError('');
+    onCheck(trimmed, checked.range, {
+      url: trimmed,
+      start: start.trim(),
+      length: length.trim(),
+    });
+  };
+
+  return (
+    <ModalShell
+      labelledBy="vod-modal-title"
+      className="modal live-modal vod-modal"
+      onClose={onClose}
+      closeOnBackdrop
+      focusKey="idle"
+    >
+      <div className="modal-top">
+        <span className="modal-icon is-lime">
+          <Link2 size={23} aria-hidden="true" />
+        </span>
+        <button
+          type="button"
+          className="icon-btn modal-close"
+          onClick={onClose}
+          aria-label="Close VOD link dialog"
+        >
+          <X size={18} aria-hidden="true" />
+        </button>
+      </div>
+
+      <span className="modal-kicker">VOD link</span>
+      <h2 className="modal-title" id="vod-modal-title">
+        Check a VOD link.
+      </h2>
+      <p className="modal-copy">
+        Paste a Twitch VOD link or a direct video link. Clutch reads the VOD, finds
+        highlight moments, and lets you cut vertical clips.
+      </p>
+
+      <form className="live-form" onSubmit={handleSubmit}>
+        <div className="live-field">
+          <label className="field-label" htmlFor="vod-url">
+            VOD link
+          </label>
+          <input
+            id="vod-url"
+            className="text-input live-url-input"
+            type="text"
+            inputMode="url"
+            autoComplete="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            value={url}
+            onChange={(event) => setUrl(event.target.value)}
+            placeholder="https://www.twitch.tv/videos/123456789 or https://example.com/vod.mp4"
+          />
+          <p className="live-help">
+            Twitch VOD links, direct MP4, MOV, M4V, WebM, MKV, or HLS (.m3u8) links. The hosted
+            preview keeps imports in this browser, with a {MAX_HOSTED_VOD_MB} MB limit for VOD links.
+          </p>
+        </div>
+
+        <div className="vod-range-fields">
+          <div className="live-field">
+            <label className="field-label" htmlFor="vod-start">
+              Start time (optional)
+            </label>
+            <input
+              id="vod-start"
+              className="text-input live-url-input"
+              type="text"
+              inputMode="text"
+              autoComplete="off"
+              spellCheck={false}
+              value={start}
+              onChange={(event) => {
+                setStart(event.target.value);
+                if (fieldError) setFieldError('');
+              }}
+              placeholder="0:30:00"
+              aria-describedby="vod-range-help"
+              aria-invalid={fieldError ? true : undefined}
+            />
+          </div>
+          <div className="live-field">
+            <label className="field-label" htmlFor="vod-length">
+              Length (optional)
+            </label>
+            <input
+              id="vod-length"
+              className="text-input live-url-input"
+              type="text"
+              inputMode="text"
+              autoComplete="off"
+              spellCheck={false}
+              value={length}
+              onChange={(event) => {
+                setLength(event.target.value);
+                if (fieldError) setFieldError('');
+              }}
+              placeholder="45:00"
+              aria-describedby="vod-range-help"
+              aria-invalid={fieldError ? true : undefined}
+            />
+          </div>
+        </div>
+        <p className="live-help" id="vod-range-help">
+          Pick part of a long VOD with a start time and a length. Use h:mm:ss, mm:ss, or seconds.
+          Leave both blank to use the whole VOD. The selected part can be up to 60 minutes and{' '}
+          {MAX_UPLOAD_MB} MB. Enter both for a VOD longer than 60 minutes. Start and end times
+          snap to the nearest video segment.
+        </p>
+        {fieldError && (
+          <p className="live-error" role="alert">
+            <CircleAlert size={14} aria-hidden="true" />
+            <span>{fieldError}</span>
+          </p>
+        )}
+
+        <div className="modal-actions">
+          <button type="submit" className="btn btn-primary" disabled={!url.trim()}>
+            <Search size={16} aria-hidden="true" />
+            <span>Check VOD</span>
+          </button>
+          <button type="button" className="btn btn-quiet" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      </form>
+    </ModalShell>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /* Export modal                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -482,6 +699,15 @@ export function ExportModal({ state, onClose, onRetry }: ExportModalProps) {
   const canClose = done || failed;
   const title = state.title || 'your clip';
   const hasCaptions = Boolean(state.hasCaptions);
+  const hasHeader = Boolean(state.hasHeader);
+  const layers: string[] = [];
+  if (hasHeader) layers.push('title header');
+  if (hasCaptions) layers.push('captions');
+  const burnedIn = layers.join(' and ');
+  const doneCopy = layers.length
+    ? `The ${burnedIn} ${layers.length === 1 && hasHeader ? 'is' : 'are'} baked into the picture. Your download should start on its own.`
+    : 'No captions or header were burned in. Your download should start on its own.';
+  const ratioMeta = ASPECT_RATIOS[state.aspectRatio ?? DEFAULT_ASPECT_RATIO];
   const labelledBy = working
     ? 'export-modal-title'
     : done
@@ -513,9 +739,9 @@ export function ExportModal({ state, onClose, onRetry }: ExportModalProps) {
             Cutting &ldquo;{title}&rdquo;
           </h2>
           <p className="modal-copy">
-            Clutch is rendering a real 1080×1920 MP4
-            {hasCaptions ? ' with the captions burned into the picture' : ' without captions'}. Keep this
-            tab open.
+            Clutch is rendering a real {ratioMeta.width}×{ratioMeta.height} MP4
+            {burnedIn ? ` with the ${burnedIn} burned into the picture` : ' with no captions or header'}.
+            Keep this tab open.
           </p>
 
           <div className="progress-block">
@@ -531,7 +757,7 @@ export function ExportModal({ state, onClose, onRetry }: ExportModalProps) {
           <p className="modal-tip">
             {elapsed > 16
               ? 'Still rendering. Longer clips take a little more time to encode.'
-              : 'Most clips finish in under 30 seconds. The finished file downloads on its own.'}
+              : 'The finished file downloads on its own. Clips up to 2 minutes can take longer.'}
           </p>
         </>
       )}
@@ -547,7 +773,10 @@ export function ExportModal({ state, onClose, onRetry }: ExportModalProps) {
             <X size={18} aria-hidden="true" />
           </button>
           <div className="result-layout">
-            <div className="result-phone">
+            <div
+              className="result-phone"
+              style={{ aspectRatio: `${ratioMeta.width} / ${ratioMeta.height}` }}
+            >
               <video
                 className="result-video"
                 src={state.url}
@@ -565,11 +794,7 @@ export function ExportModal({ state, onClose, onRetry }: ExportModalProps) {
               <h2 className="modal-title" id="export-done-title">
                 Clip ready to post.
               </h2>
-              <p className="modal-copy">
-                {hasCaptions
-                  ? 'The captions are baked into the picture. Your download should start on its own.'
-                  : 'No captions were burned in. Your download should start on its own.'}
-              </p>
+              <p className="modal-copy">{doneCopy}</p>
               <div className="result-file">
                 <span className="result-file-icon" aria-hidden="true">
                   <Film size={17} />
@@ -577,7 +802,8 @@ export function ExportModal({ state, onClose, onRetry }: ExportModalProps) {
                 <div>
                   <b>{state.fileName}</b>
                   <span>
-                    {formatBytes(state.size ?? 0)} · {formatSeconds(state.duration ?? 0)} · 1080×1920 · MP4
+                    {formatBytes(state.size ?? 0)} · {formatSeconds(state.duration ?? 0)} ·{' '}
+                    {ratioMeta.width}×{ratioMeta.height} · MP4
                   </span>
                 </div>
               </div>
@@ -591,6 +817,13 @@ export function ExportModal({ state, onClose, onRetry }: ExportModalProps) {
               </div>
             </div>
           </div>
+          <PublishPanel
+            exportUrl={state.url}
+            fileName={state.fileName ?? 'clutch-clip.mp4'}
+            title={title}
+            aspectRatio={state.aspectRatio}
+            duration={state.duration}
+          />
         </>
       )}
 

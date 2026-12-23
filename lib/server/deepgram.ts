@@ -1,5 +1,15 @@
 import type { WordTimestamp } from '@/lib/types';
 
+/**
+ * Reads the Deepgram API key. The canonical name is DEEPGRAM_API_KEY. Local dev
+ * also accepts `Deepgram` because Freebuff writes project secrets into .env.local
+ * using the secret's display name.
+ */
+export function getDeepgramApiKey(): string | undefined {
+  const key = process.env.DEEPGRAM_API_KEY?.trim() || process.env.Deepgram?.trim();
+  return key || undefined;
+}
+
 /** Sends audio to Deepgram and returns word-level timestamps. Works on Node and Workers. */
 export async function transcribeWithDeepgram(
   audio: Uint8Array,

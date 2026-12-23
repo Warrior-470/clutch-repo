@@ -8,13 +8,33 @@ import {
   splitCueLines,
 } from '@/lib/captions';
 import { findMoments } from '@/lib/highlights';
+import {
+  HEADER_SIZE,
+  HEADER_TOP,
+  HEADER_WIDTH,
+  fitHeaderFontSize,
+  headerLines,
+} from '@/lib/header';
+import {
+  BACKDROP_COLORS,
+  backdropPatternTile,
+  backdropTileRgba,
+  planFrameExport,
+  type BackdropMode,
+} from '@/lib/frames';
 import type { MuxModule } from 'mux.js';
-import type {
-  AnalysisResult,
-  CaptionStyleId,
-  Cue,
-  ExportRequest,
-  WordTimestamp,
+import {
+  MAX_CLIP_SECONDS,
+  MIN_CLIP_SECONDS,
+  type AnalysisResult,
+  type BackdropColorId,
+  type BackdropPatternId,
+  type BackdropStyle,
+  type CaptionStyleId,
+  type Cue,
+  type ExportRequest,
+  type FrameLayout,
+  type WordTimestamp,
 } from '@/lib/types';
 
 const EVEN_SPLIT_NOTICE = 'No usable sound was found, so clips were split evenly and have no captions.';
@@ -23,7 +43,7 @@ const EVEN_SPLIT_NOTICE = 'No usable sound was found, so clips were split evenly
 /* TS -> MP4 remux for live clips                                      */
 /* ------------------------------------------------------------------ */
 
-/** Converts MPEG-TS live segments into one fragmented MP4 blob in the browser. */
+/** Converts MPEG-TS live segments into one progressive MP4 blob in the browser. */
 export async function transmuxTsToMp4(parts: Uint8Array[]): Promise<Blob> {
   const loaded = (await import('mux.js')) as unknown as MuxModule & { default?: MuxModule };
   const muxjs = loaded.default ?? loaded;
@@ -38,10 +58,10 @@ export async function transmuxTsToMp4(parts: Uint8Array[]): Promise<Blob> {
   for (const part of parts) transmuxer.push(part);
   transmuxer.flush();
   if (!initSegment && chunks.length === 0) throw new Error('Could not read the live stream video.');
-  const blobParts: BlobPart[] = [];
-  if (initSegment) blobParts.push(new Uint8Array(initSegment));
-  for (const chunk of chunks) blobParts.push(new Uint8Array(chunk));
-  return new Blob(blobParts, { type: 'video/mp4' });
+  if (initSegment) {
+    return buildFmp4Clip(initSegment, chunks);
+  }
+  return new Blob(chunks as BlobPart[], { type: 'video/mp4' });
 }
 
 interface Mp4Box {
@@ -51,7 +71,8 @@ interface Mp4Box {
   end: number;
 }
 
-function scanMp4Boxes(bytes: Uint8Array, view: DataView, start: number, end: number): Mp4Box[] {
+function scanMp4Boxes(bytes: Uint8Array, start: number, end: number): Mp4Box[] {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const boxes: Mp4Box[] = [];
   let offset = start;
   while (offset + 8 <= end) {
@@ -77,61 +98,579 @@ function scanMp4Boxes(bytes: Uint8Array, view: DataView, start: number, end: num
   return boxes;
 }
 
-/**
- * Moves one movie fragment onto the clip timeline. Source HLS segments carry
- * stream-wide decode times, so each track is shifted by its first decode time.
- */
-function rebaseMp4Fragment(fragment: Uint8Array, trackBases: Map<number, number>): void {
-  const view = new DataView(fragment.buffer, fragment.byteOffset, fragment.byteLength);
-  for (const moof of scanMp4Boxes(fragment, view, 0, fragment.byteLength)) {
-    if (moof.type !== 'moof') continue;
-    for (const traf of scanMp4Boxes(fragment, view, moof.bodyStart, moof.end)) {
-      if (traf.type !== 'traf') continue;
-      let trackId = -1;
-      let tfdt: Mp4Box | null = null;
-      for (const child of scanMp4Boxes(fragment, view, traf.bodyStart, traf.end)) {
-        if (child.type === 'tfhd') trackId = view.getUint32(child.bodyStart + 4);
-        else if (child.type === 'tfdt') tfdt = child;
-      }
-      if (!tfdt || trackId < 0) continue;
-      const version = fragment[tfdt.bodyStart];
-      const timeOffset = tfdt.bodyStart + 4;
-      if (timeOffset + (version === 1 ? 8 : 4) > tfdt.end) continue;
-      const raw = version === 1 ? Number(view.getBigUint64(timeOffset)) : view.getUint32(timeOffset);
-      let base = trackBases.get(trackId);
-      if (base === undefined) {
-        base = raw;
-        trackBases.set(trackId, base);
-      }
-      const next = Math.max(0, raw - base);
-      if (version === 1) {
-        view.setBigUint64(timeOffset, BigInt(next));
-      } else {
-        view.setUint32(timeOffset, Math.min(0xffffffff, next));
+function readU32(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] << 24) |
+      (bytes[offset + 1] << 16) |
+      (bytes[offset + 2] << 8) |
+      bytes[offset + 3]) >>>
+    0
+  );
+}
+
+function readI32(bytes: Uint8Array, offset: number): number {
+  return (bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3];
+}
+
+function readU64(bytes: Uint8Array, offset: number): number {
+  return readU32(bytes, offset) * 0x100000000 + readU32(bytes, offset + 4);
+}
+
+function writeU32(bytes: Uint8Array, offset: number, value: number): void {
+  const value32 = value >>> 0;
+  bytes[offset] = value32 >>> 24;
+  bytes[offset + 1] = (value32 >>> 16) & 0xff;
+  bytes[offset + 2] = (value32 >>> 8) & 0xff;
+  bytes[offset + 3] = value32 & 0xff;
+}
+
+function writeU64(bytes: Uint8Array, offset: number, value: number): void {
+  const high = Math.floor(value / 0x100000000);
+  writeU32(bytes, offset, high);
+  writeU32(bytes, offset + 4, value - high * 0x100000000);
+}
+
+function asciiBytes(text: string): Uint8Array {
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+  return bytes;
+}
+
+function asciiText(bytes: Uint8Array, offset: number, length: number): string {
+  let text = '';
+  for (let i = 0; i < length; i++) text += String.fromCharCode(bytes[offset + i] ?? 0);
+  return text;
+}
+
+function makeMp4Box(type: string, ...bodies: Uint8Array[]): Uint8Array {
+  let size = 8;
+  for (const body of bodies) size += body.length;
+  const box = new Uint8Array(size);
+  writeU32(box, 0, size);
+  box.set(asciiBytes(type), 4);
+  let offset = 8;
+  for (const body of bodies) {
+    box.set(body, offset);
+    offset += body.length;
+  }
+  return box;
+}
+
+function packU32(...values: number[]): Uint8Array {
+  const bytes = new Uint8Array(values.length * 4);
+  values.forEach((value, index) => writeU32(bytes, index * 4, value));
+  return bytes;
+}
+
+interface Fmp4Defaults {
+  sdi: number;
+  duration: number;
+  size: number;
+  flags: number;
+}
+
+interface Fmp4Track {
+  trackId: number;
+  timescale: number;
+  handler: string;
+  stsd: Uint8Array | null;
+  defaults: Fmp4Defaults;
+}
+
+interface Fmp4InitInfo {
+  init: Uint8Array;
+  ftypBytes: Uint8Array;
+  moovChildren: Mp4Box[];
+  movieTimescale: number;
+  tracks: Map<number, Fmp4Track>;
+  trackOrder: number[];
+}
+
+interface Fmp4Sample {
+  data: Uint8Array;
+  duration: number;
+  size: number;
+  flags: number;
+  cts: number;
+}
+
+interface Fmp4Chunk {
+  trackId: number;
+  samples: Fmp4Sample[];
+  sdi: number;
+}
+
+interface Fmp4TrackOffsets {
+  chunks: Fmp4Chunk[];
+  offsets: number[];
+}
+
+function readFmp4Track(init: Uint8Array, trakBox: Mp4Box): Fmp4Track {
+  let trackId = 0;
+  let timescale = 0;
+  let handler = '';
+  let stsd: Uint8Array | null = null;
+  for (const child of scanMp4Boxes(init, trakBox.bodyStart, trakBox.end)) {
+    if (child.type === 'tkhd') {
+      const version = init[child.bodyStart];
+      trackId = readU32(init, child.bodyStart + (version === 1 ? 20 : 12));
+    } else if (child.type === 'mdia') {
+      for (const mediaChild of scanMp4Boxes(init, child.bodyStart, child.end)) {
+        if (mediaChild.type === 'mdhd') {
+          const version = init[mediaChild.bodyStart];
+          timescale = readU32(init, mediaChild.bodyStart + (version === 1 ? 20 : 12));
+        } else if (mediaChild.type === 'hdlr') {
+          handler = asciiText(init, mediaChild.bodyStart + 8, 4);
+        } else if (mediaChild.type === 'minf') {
+          for (const minfChild of scanMp4Boxes(init, mediaChild.bodyStart, mediaChild.end)) {
+            if (minfChild.type !== 'stbl') continue;
+            for (const stblChild of scanMp4Boxes(init, minfChild.bodyStart, minfChild.end)) {
+              if (stblChild.type === 'stsd') stsd = init.slice(stblChild.start, stblChild.end);
+            }
+          }
+        }
       }
     }
   }
+  return {
+    trackId,
+    timescale,
+    handler,
+    stsd,
+    defaults: { sdi: 1, duration: 0, size: 0, flags: 0 },
+  };
+}
+
+function readFmp4Init(init: Uint8Array): Fmp4InitInfo {
+  const boxes = scanMp4Boxes(init, 0, init.length);
+  const ftyp = boxes.find((box) => box.type === 'ftyp');
+  const moov = boxes.find((box) => box.type === 'moov');
+  if (!moov) throw new Error('Could not read the live stream video.');
+  const moovChildren = scanMp4Boxes(init, moov.bodyStart, moov.end);
+  const mvhd = moovChildren.find((box) => box.type === 'mvhd');
+  if (!mvhd) throw new Error('Could not read the live stream video.');
+  const movieTimescale = readU32(
+    init,
+    mvhd.bodyStart + (init[mvhd.bodyStart] === 1 ? 20 : 12),
+  );
+  const ftypBytes = ftyp
+    ? init.slice(ftyp.start, ftyp.end)
+    : makeMp4Box('ftyp', asciiBytes('isom'), packU32(1), asciiBytes('isomavc1'));
+  const tracks = new Map<number, Fmp4Track>();
+  const trackOrder: number[] = [];
+  for (const child of moovChildren) {
+    if (child.type !== 'trak') continue;
+    const track = readFmp4Track(init, child);
+    if (track.trackId <= 0) continue;
+    tracks.set(track.trackId, track);
+    trackOrder.push(track.trackId);
+  }
+  const mvex = moovChildren.find((box) => box.type === 'mvex');
+  if (mvex) {
+    for (const child of scanMp4Boxes(init, mvex.bodyStart, mvex.end)) {
+      if (child.type !== 'trex') continue;
+      const track = tracks.get(readU32(init, child.bodyStart + 4));
+      if (!track) continue;
+      track.defaults = {
+        sdi: readU32(init, child.bodyStart + 8),
+        duration: readU32(init, child.bodyStart + 12),
+        size: readU32(init, child.bodyStart + 16),
+        flags: readU32(init, child.bodyStart + 20),
+      };
+    }
+  }
+  return { init, ftypBytes, moovChildren, movieTimescale, tracks, trackOrder };
+}
+
+function parseFmp4Chunks(info: Fmp4InitInfo, parts: Uint8Array[]): Fmp4Chunk[] {
+  const chunks: Fmp4Chunk[] = [];
+  for (const part of parts) {
+    const boxes = scanMp4Boxes(part, 0, part.length);
+    for (let boxIndex = 0; boxIndex < boxes.length; boxIndex++) {
+      const moof = boxes[boxIndex];
+      if (moof.type !== 'moof') continue;
+      let mdat: Mp4Box | null = null;
+      for (let next = boxIndex + 1; next < boxes.length; next++) {
+        if (boxes[next].type === 'moof') break;
+        if (boxes[next].type === 'mdat') {
+          mdat = boxes[next];
+          break;
+        }
+      }
+      let previousTrafEnd = moof.start;
+      for (const traf of scanMp4Boxes(part, moof.bodyStart, moof.end)) {
+        if (traf.type !== 'traf') continue;
+        let tfhd: Mp4Box | null = null;
+        const truns: Mp4Box[] = [];
+        for (const child of scanMp4Boxes(part, traf.bodyStart, traf.end)) {
+          if (child.type === 'tfhd') tfhd = child;
+          else if (child.type === 'trun') truns.push(child);
+        }
+        if (!tfhd) continue;
+        const tfhdFlags = readU32(part, tfhd.bodyStart) & 0xffffff;
+        const trackId = readU32(part, tfhd.bodyStart + 4);
+        const track = info.tracks.get(trackId);
+        if (!track) throw new Error('Could not read the live stream video.');
+
+        let cursor = tfhd.bodyStart + 8;
+        let baseOffset: number | null = null;
+        if (tfhdFlags & 0x1) {
+          baseOffset = readU64(part, cursor);
+          cursor += 8;
+        }
+        let sdi: number | null = null;
+        let defaultDuration: number | null = null;
+        let defaultSize: number | null = null;
+        let defaultFlags: number | null = null;
+        if (tfhdFlags & 0x2) {
+          sdi = readU32(part, cursor);
+          cursor += 4;
+        }
+        if (tfhdFlags & 0x8) {
+          defaultDuration = readU32(part, cursor);
+          cursor += 4;
+        }
+        if (tfhdFlags & 0x10) {
+          defaultSize = readU32(part, cursor);
+          cursor += 4;
+        }
+        if (tfhdFlags & 0x20) {
+          defaultFlags = readU32(part, cursor);
+          cursor += 4;
+        }
+        const sampleDescription = sdi ?? track.defaults.sdi ?? 1;
+        const fallbackDuration = defaultDuration ?? track.defaults.duration ?? 0;
+        const fallbackSize = defaultSize ?? track.defaults.size ?? 0;
+        const fallbackFlags = defaultFlags ?? track.defaults.flags ?? 0;
+        const base =
+          baseOffset ??
+          (tfhdFlags & 0x020000 ? moof.start : previousTrafEnd);
+        let fallbackPosition = mdat ? mdat.bodyStart : null;
+
+        for (const trun of truns) {
+          const version = part[trun.bodyStart];
+          const trunFlags = readU32(part, trun.bodyStart) & 0xffffff;
+          const sampleCount = readU32(part, trun.bodyStart + 4);
+          let field = trun.bodyStart + 8;
+          let dataOffset: number | null = null;
+          let firstSampleFlags: number | null = null;
+          if (trunFlags & 0x1) {
+            dataOffset = readI32(part, field);
+            field += 4;
+          }
+          if (trunFlags & 0x4) {
+            firstSampleFlags = readU32(part, field);
+            field += 4;
+          }
+          let dataPosition = dataOffset !== null ? base + dataOffset : fallbackPosition;
+          if (dataPosition === null) throw new Error('Could not read the live stream video.');
+          const samples: Fmp4Sample[] = [];
+          for (let i = 0; i < sampleCount; i++) {
+            let duration = fallbackDuration;
+            let size = fallbackSize;
+            let sampleFlags = i === 0 && firstSampleFlags !== null ? firstSampleFlags : fallbackFlags;
+            let cts = 0;
+            if (trunFlags & 0x100) {
+              duration = readU32(part, field);
+              field += 4;
+            }
+            if (trunFlags & 0x200) {
+              size = readU32(part, field);
+              field += 4;
+            }
+            if (trunFlags & 0x400) {
+              sampleFlags = readU32(part, field);
+              field += 4;
+            }
+            if (trunFlags & 0x800) {
+              cts = version === 1 ? readI32(part, field) : readU32(part, field);
+              field += 4;
+            }
+            if (duration <= 0 || size <= 0 || dataPosition < 0 || dataPosition + size > part.length) {
+              throw new Error('Could not read the live stream video.');
+            }
+            samples.push({
+              data: part.subarray(dataPosition, dataPosition + size),
+              duration,
+              size,
+              flags: sampleFlags,
+              cts,
+            });
+            dataPosition += size;
+          }
+          fallbackPosition = dataPosition;
+          previousTrafEnd = dataPosition;
+          if (samples.length > 0) chunks.push({ trackId, samples, sdi: sampleDescription });
+        }
+      }
+    }
+  }
+  return chunks;
+}
+
+function buildSampleTable(
+  track: Fmp4Track,
+  chunks: Fmp4Chunk[],
+  offsets: number[],
+): { stbl: Uint8Array; totalDuration: number } {
+  if (!track.stsd) throw new Error('Could not read the live stream video.');
+  if (chunks.length !== offsets.length) throw new Error('Could not read the live stream video.');
+
+  let sampleCount = 0;
+  let totalDuration = 0;
+  let minCts = Number.POSITIVE_INFINITY;
+  let maxCts = Number.NEGATIVE_INFINITY;
+  const runLengths: { count: number; delta: number }[] = [];
+  for (const chunk of chunks) {
+    for (const sample of chunk.samples) {
+      sampleCount += 1;
+      totalDuration += sample.duration;
+      minCts = Math.min(minCts, sample.cts);
+      maxCts = Math.max(maxCts, sample.cts);
+      const last = runLengths[runLengths.length - 1];
+      if (last && last.delta === sample.duration) last.count += 1;
+      else runLengths.push({ count: 1, delta: sample.duration });
+    }
+  }
+  if (sampleCount === 0) throw new Error('Could not read the live stream video.');
+
+  const stblParts: Uint8Array[] = [track.stsd];
+
+  const sttsBody = new Uint8Array(8 + runLengths.length * 8);
+  writeU32(sttsBody, 4, runLengths.length);
+  runLengths.forEach((run, index) => {
+    writeU32(sttsBody, 8 + index * 8, run.count);
+    writeU32(sttsBody, 12 + index * 8, run.delta);
+  });
+  stblParts.push(makeMp4Box('stts', sttsBody));
+
+  if (maxCts > minCts) {
+    if (maxCts - minCts > 0xffffffff) throw new Error('Could not read the live stream video.');
+    const cttsRuns: { count: number; offset: number }[] = [];
+    for (const chunk of chunks) {
+      for (const sample of chunk.samples) {
+        const offset = sample.cts - minCts;
+        const last = cttsRuns[cttsRuns.length - 1];
+        if (last && last.offset === offset) last.count += 1;
+        else cttsRuns.push({ count: 1, offset });
+      }
+    }
+    const cttsBody = new Uint8Array(8 + cttsRuns.length * 8);
+    writeU32(cttsBody, 4, cttsRuns.length);
+    cttsRuns.forEach((run, index) => {
+      writeU32(cttsBody, 8 + index * 8, run.count);
+      writeU32(cttsBody, 12 + index * 8, run.offset);
+    });
+    stblParts.push(makeMp4Box('ctts', cttsBody));
+  }
+
+  if (track.handler === 'vide') {
+    const syncSamples: number[] = [];
+    let sampleIndex = 0;
+    for (const chunk of chunks) {
+      for (const sample of chunk.samples) {
+        sampleIndex += 1;
+        if (((sample.flags >>> 16) & 1) === 0) syncSamples.push(sampleIndex);
+      }
+    }
+    if (syncSamples.length === 0) syncSamples.push(1);
+    const stssBody = new Uint8Array(8 + syncSamples.length * 4);
+    writeU32(stssBody, 4, syncSamples.length);
+    syncSamples.forEach((sampleNumber, index) => writeU32(stssBody, 8 + index * 4, sampleNumber));
+    stblParts.push(makeMp4Box('stss', stssBody));
+  }
+
+  const chunkMap: { firstChunk: number; samplesPerChunk: number; sdi: number }[] = [];
+  chunks.forEach((chunk, index) => {
+    const last = chunkMap[chunkMap.length - 1];
+    const count = chunk.samples.length;
+    if (!last || last.samplesPerChunk !== count || last.sdi !== chunk.sdi) {
+      chunkMap.push({ firstChunk: index + 1, samplesPerChunk: count, sdi: chunk.sdi });
+    }
+  });
+  const stscBody = new Uint8Array(8 + chunkMap.length * 12);
+  writeU32(stscBody, 4, chunkMap.length);
+  chunkMap.forEach((entry, index) => {
+    writeU32(stscBody, 8 + index * 12, entry.firstChunk);
+    writeU32(stscBody, 12 + index * 12, entry.samplesPerChunk);
+    writeU32(stscBody, 16 + index * 12, entry.sdi);
+  });
+  stblParts.push(makeMp4Box('stsc', stscBody));
+
+  const stszBody = new Uint8Array(12 + sampleCount * 4);
+  writeU32(stszBody, 8, sampleCount);
+  let sizeOffset = 12;
+  for (const chunk of chunks) {
+    for (const sample of chunk.samples) {
+      writeU32(stszBody, sizeOffset, sample.size);
+      sizeOffset += 4;
+    }
+  }
+  stblParts.push(makeMp4Box('stsz', stszBody));
+
+  if (offsets.some((offset) => offset > 0xffffffff)) {
+    throw new Error('Could not read the live stream video.');
+  }
+  const stcoBody = new Uint8Array(8 + offsets.length * 4);
+  writeU32(stcoBody, 4, offsets.length);
+  offsets.forEach((offset, index) => writeU32(stcoBody, 8 + index * 4, offset));
+  stblParts.push(makeMp4Box('stco', stcoBody));
+
+  return { stbl: makeMp4Box('stbl', ...stblParts), totalDuration };
+}
+
+function rebuildMoov(info: Fmp4InitInfo, offsetsByTrack: Map<number, Fmp4TrackOffsets>): Uint8Array {
+  const { init, moovChildren, movieTimescale, tracks, trackOrder } = info;
+  const moovParts: Uint8Array[] = [];
+  let mvhdRaw: Uint8Array | null = null;
+  let movieDuration = 0;
+  let trackIndex = 0;
+
+  for (const child of moovChildren) {
+    if (child.type === 'mvex') continue;
+    if (child.type === 'mvhd') {
+      mvhdRaw = init.slice(child.start, child.end);
+      moovParts.push(mvhdRaw);
+      continue;
+    }
+    if (child.type !== 'trak') {
+      moovParts.push(init.slice(child.start, child.end));
+      continue;
+    }
+    const trackId = trackOrder[trackIndex];
+    trackIndex += 1;
+    const track = trackId === undefined ? undefined : tracks.get(trackId);
+    const trackOffsets = trackId === undefined ? undefined : offsetsByTrack.get(trackId);
+    if (!track || !trackOffsets || !track.timescale) {
+      throw new Error('Could not read the live stream video.');
+    }
+    const { stbl, totalDuration } = buildSampleTable(
+      track,
+      trackOffsets.chunks,
+      trackOffsets.offsets,
+    );
+    const trackMovieDuration = Math.round((totalDuration / track.timescale) * movieTimescale);
+    if (trackMovieDuration > movieDuration) movieDuration = trackMovieDuration;
+
+    const rawTrak = init.slice(child.start, child.end);
+    const rebuiltTrak: Uint8Array[] = [];
+    for (const trakChild of scanMp4Boxes(rawTrak, 8, rawTrak.length)) {
+      if (trakChild.type === 'tkhd') {
+        const raw = rawTrak.slice(trakChild.start, trakChild.end);
+        const version = rawTrak[trakChild.bodyStart];
+        const localBody = trakChild.bodyStart - trakChild.start;
+        if (version === 1) {
+          writeU64(raw, localBody + 28, trackMovieDuration);
+        } else {
+          if (trackMovieDuration > 0xffffffff) throw new Error('Could not read the live stream video.');
+          writeU32(raw, localBody + 20, trackMovieDuration);
+        }
+        rebuiltTrak.push(raw);
+      } else if (trakChild.type === 'mdia') {
+        const rebuiltMdia: Uint8Array[] = [];
+        for (const mediaChild of scanMp4Boxes(rawTrak, trakChild.bodyStart, trakChild.end)) {
+          if (mediaChild.type === 'mdhd') {
+            const raw = rawTrak.slice(mediaChild.start, mediaChild.end);
+            const version = rawTrak[mediaChild.bodyStart];
+            const localBody = mediaChild.bodyStart - mediaChild.start;
+            if (version === 1) {
+              writeU64(raw, localBody + 24, totalDuration);
+            } else {
+              if (totalDuration > 0xffffffff) throw new Error('Could not read the live stream video.');
+              writeU32(raw, localBody + 16, totalDuration);
+            }
+            rebuiltMdia.push(raw);
+          } else if (mediaChild.type === 'minf') {
+            const rebuiltMinf: Uint8Array[] = [];
+            for (const minfChild of scanMp4Boxes(rawTrak, mediaChild.bodyStart, mediaChild.end)) {
+              rebuiltMinf.push(
+                minfChild.type === 'stbl'
+                  ? stbl
+                  : rawTrak.slice(minfChild.start, minfChild.end),
+              );
+            }
+            rebuiltMdia.push(makeMp4Box('minf', ...rebuiltMinf));
+          } else {
+            rebuiltMdia.push(rawTrak.slice(mediaChild.start, mediaChild.end));
+          }
+        }
+        rebuiltTrak.push(makeMp4Box('mdia', ...rebuiltMdia));
+      } else {
+        rebuiltTrak.push(rawTrak.slice(trakChild.start, trakChild.end));
+      }
+    }
+    moovParts.push(makeMp4Box('trak', ...rebuiltTrak));
+  }
+
+  if (mvhdRaw) {
+    const version = mvhdRaw[8];
+    if (version === 1) {
+      writeU64(mvhdRaw, 8 + 24, movieDuration);
+    } else {
+      if (movieDuration > 0xffffffff) throw new Error('Could not read the live stream video.');
+      writeU32(mvhdRaw, 8 + 16, movieDuration);
+    }
+  }
+  return makeMp4Box('moov', ...moovParts);
 }
 
 /**
- * Joins fMP4/CMAF HLS segments (an init segment plus media fragments) into one
- * playable MP4 blob. Event boxes are dropped and track times start at zero.
+ * Joins fMP4/CMAF HLS segments into one progressive MP4 blob. HLS init
+ * segments leave the movie and track durations unknown, which makes some
+ * players show a black clip. Rebuilding the sample tables gives every player
+ * a normal MP4 with the real duration and byte offsets.
  */
 export function buildFmp4Clip(init: Uint8Array, parts: Uint8Array[]): Blob {
-  const blobParts: BlobPart[] = [new Uint8Array(init)];
-  const trackBases = new Map<number, number>();
-  for (const part of parts) {
-    const view = new DataView(part.buffer, part.byteOffset, part.byteLength);
-    for (const box of scanMp4Boxes(part, view, 0, part.byteLength)) {
-      if (box.type === 'emsg' || box.type === 'sidx') continue;
-      if (box.type === 'moof') {
-        const fragment = part.slice(box.start, box.end);
-        rebaseMp4Fragment(fragment, trackBases);
-        blobParts.push(fragment);
-      } else {
-        blobParts.push(new Uint8Array(part.subarray(box.start, box.end)));
-      }
-    }
+  const info = readFmp4Init(init);
+  const chunks = parseFmp4Chunks(info, parts);
+  if (chunks.length === 0) throw new Error('Could not read the live stream video.');
+
+  let payloadSize = 0;
+  for (const chunk of chunks) {
+    for (const sample of chunk.samples) payloadSize += sample.size;
+  }
+
+  const placeholder = new Map<number, Fmp4TrackOffsets>();
+  for (const trackId of info.trackOrder) {
+    const trackChunks = chunks.filter((chunk) => chunk.trackId === trackId);
+    placeholder.set(trackId, {
+      chunks: trackChunks,
+      offsets: trackChunks.map(() => 0),
+    });
+  }
+  const placeholderMoov = rebuildMoov(info, placeholder);
+  const mdatHeaderSize = payloadSize + 8 > 0xffffffff ? 16 : 8;
+  let cursor = info.ftypBytes.length + placeholderMoov.length + mdatHeaderSize;
+
+  const offsetsByTrack = new Map<number, Fmp4TrackOffsets>();
+  for (const trackId of info.trackOrder) offsetsByTrack.set(trackId, { chunks: [], offsets: [] });
+  for (const chunk of chunks) {
+    const entry = offsetsByTrack.get(chunk.trackId);
+    if (!entry) throw new Error('Could not read the live stream video.');
+    entry.chunks.push(chunk);
+    entry.offsets.push(cursor);
+    for (const sample of chunk.samples) cursor += sample.size;
+  }
+
+  const moov = rebuildMoov(info, offsetsByTrack);
+  if (moov.length !== placeholderMoov.length) throw new Error('Could not read the live stream video.');
+  const mdatHeader = new Uint8Array(mdatHeaderSize);
+  if (mdatHeaderSize === 8) {
+    writeU32(mdatHeader, 0, payloadSize + 8);
+    mdatHeader.set(asciiBytes('mdat'), 4);
+  } else {
+    writeU32(mdatHeader, 0, 1);
+    mdatHeader.set(asciiBytes('mdat'), 4);
+    writeU64(mdatHeader, 8, payloadSize + 16);
+  }
+
+  const blobParts: BlobPart[] = [
+    new Uint8Array(info.ftypBytes),
+    new Uint8Array(moov),
+    mdatHeader,
+  ];
+  for (const chunk of chunks) {
+    for (const sample of chunk.samples) blobParts.push(sample.data as BlobPart);
   }
   return new Blob(blobParts, { type: 'video/mp4' });
 }
@@ -189,12 +728,24 @@ function energyFromAudioBuffer(buffer: AudioBuffer): { energy: number[]; step: n
   return normalizeEnergy(raw, bucketFrames / sampleRate);
 }
 
-function encodeWav16kMono(buffer: AudioBuffer): Uint8Array {
+function encodeWav16kMono(
+  buffer: AudioBuffer,
+  startSeconds = 0,
+  lengthSeconds = buffer.duration - startSeconds,
+): Uint8Array {
   const targetRate = 16000;
   const channels: Float32Array[] = [];
   for (let c = 0; c < buffer.numberOfChannels; c++) channels.push(buffer.getChannelData(c));
   const totalFrames = buffer.length;
-  const outFrames = Math.max(1, Math.round(buffer.duration * targetRate));
+  const totalOutFrames = Math.max(1, Math.round(buffer.duration * targetRate));
+  const startOut = Math.min(
+    Math.max(0, totalOutFrames - 1),
+    Math.max(0, Math.round(startSeconds * targetRate)),
+  );
+  const outFrames = Math.max(
+    1,
+    Math.min(Math.round(lengthSeconds * targetRate), totalOutFrames - startOut),
+  );
   const ratio = buffer.sampleRate / targetRate;
   const dataSize = outFrames * 2;
   const out = new Uint8Array(44 + dataSize);
@@ -216,7 +767,7 @@ function encodeWav16kMono(buffer: AudioBuffer): Uint8Array {
   writeAscii(36, 'data');
   view.setUint32(40, dataSize, true);
   for (let i = 0; i < outFrames; i++) {
-    const srcPos = i * ratio;
+    const srcPos = (startOut + i) * ratio;
     const idx = Math.min(totalFrames - 1, Math.max(0, Math.floor(srcPos)));
     const next = Math.min(totalFrames - 1, idx + 1);
     const frac = srcPos - Math.floor(srcPos);
@@ -231,6 +782,7 @@ function encodeWav16kMono(buffer: AudioBuffer): Uint8Array {
   return out;
 }
 
+/** Decodes at 8 kHz so a 60-minute VOD fits in memory, and reuses the buffer. */
 function waitForAudioDecode(data: ArrayBuffer): Promise<AudioBuffer | null> {
   return new Promise((resolve) => {
     let settled = false;
@@ -240,22 +792,25 @@ function waitForAudioDecode(data: ArrayBuffer): Promise<AudioBuffer | null> {
       clearTimeout(timer);
       resolve(value);
     };
-    const timer = window.setTimeout(() => done(null), 12000);
+    const timer = window.setTimeout(() => done(null), 60000);
     try {
-      const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!Ctor) {
+      const Offline = window.OfflineAudioContext ||
+        (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext }).webkitOfflineAudioContext;
+      const Live = window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      const context = Offline ? new Offline(1, 1, 8000) : Live ? new Live() : null;
+      if (!context) {
         done(null);
         return;
       }
-      const context = new Ctor();
       context
-        .decodeAudioData(data.slice(0))
+        .decodeAudioData(data)
         .then((buffer) => {
-          void context.close().catch(() => {});
+          if (context instanceof AudioContext) void context.close().catch(() => {});
           done(buffer);
         })
         .catch(() => {
-          void context.close().catch(() => {});
+          if (context instanceof AudioContext) void context.close().catch(() => {});
           done(null);
         });
     } catch {
@@ -263,6 +818,9 @@ function waitForAudioDecode(data: ArrayBuffer): Promise<AudioBuffer | null> {
     }
   });
 }
+
+/** Each speech request stays under the server's 30 MB audio limit. */
+const TRANSCRIBE_CHUNK_SECONDS = 600;
 
 async function transcribeWav(wav: Uint8Array): Promise<{
   words?: WordTimestamp[];
@@ -341,12 +899,130 @@ export function readBrowserVideoDuration(blob: Blob): Promise<number> {
 }
 
 /** Builds energy, caption cues and moments for a live clip blob in the browser. */
+export interface HostedAudioChunk {
+  startSeconds: number;
+  duration: number;
+  load: () => Promise<Blob>;
+}
+
+/**
+ * Analyzes a long stream one small chunk at a time. Decoding the whole audio
+ * track at once crashed the browser tab for 60-minute VODs.
+ */
+export async function analyzeHostedChunks(
+  chunks: HostedAudioChunk[],
+  fallbackDuration: number,
+): Promise<AnalysisResult> {
+  const duration = Math.max(1, fallbackDuration);
+  const step = Math.max(0.5, duration / 600);
+  const bucketCount = Math.max(1, Math.ceil(duration / step));
+  const sums = new Float64Array(bucketCount);
+  const counts = new Float64Array(bucketCount);
+  const collected: WordTimestamp[] = [];
+  let anyDecoded = false;
+  let notice: string | undefined;
+  let speechOff = false;
+
+  for (const chunk of chunks) {
+    let decoded: AudioBuffer | null = null;
+    try {
+      const blob = await chunk.load();
+      decoded = await waitForAudioDecode(await blob.arrayBuffer());
+    } catch {
+      decoded = null;
+    }
+    if (!decoded || decoded.length < 16) continue;
+    anyDecoded = true;
+    const channels: Float32Array[] = [];
+    for (let c = 0; c < decoded.numberOfChannels; c++) channels.push(decoded.getChannelData(c));
+    for (let f = 0; f < decoded.length; f += 1) {
+      const time = chunk.startSeconds + f / decoded.sampleRate;
+      const bucket = Math.min(bucketCount - 1, Math.max(0, Math.floor(time / step)));
+      let sumSq = 0;
+      for (let c = 0; c < channels.length; c += 1) {
+        const value = channels[c][f] ?? 0;
+        sumSq += value * value;
+      }
+      sums[bucket] += sumSq;
+      counts[bucket] += channels.length;
+    }
+    if (!speechOff) {
+      try {
+        const wav = encodeWav16kMono(decoded, 0, decoded.duration);
+        const result = await transcribeWav(wav);
+        if (result.configured === false) {
+          notice =
+            result.notice ||
+            'Speech-to-text is not connected, so this clip has loudness-ranked moments without captions.';
+          speechOff = true;
+        } else {
+          const valid = (Array.isArray(result.words) ? result.words : [])
+            .filter(
+              (w) =>
+                w &&
+                typeof w.word === 'string' &&
+                Number.isFinite(Number(w.start)) &&
+                Number.isFinite(Number(w.end)),
+            )
+            .map((w) => ({
+              ...w,
+              start: Number(w.start) + chunk.startSeconds,
+              end: Number(w.end) + chunk.startSeconds,
+            }));
+          collected.push(...valid);
+        }
+      } catch (error) {
+        notice = `Captions are off: ${
+          error instanceof Error && error.message
+            ? error.message
+            : 'speech-to-text failed for this clip.'
+        } Clips are ranked by loudness and energy instead.`;
+        speechOff = true;
+      }
+    }
+    decoded = null;
+  }
+
+  let energyData: { energy: number[]; step: number };
+  if (anyDecoded) {
+    const raw: number[] = [];
+    for (let b = 0; b < bucketCount; b += 1) {
+      raw.push(counts[b] > 0 ? Math.sqrt(sums[b] / counts[b]) : 0);
+    }
+    energyData = normalizeEnergy(raw, step);
+  } else {
+    energyData = fallbackEnergy(duration);
+  }
+  const gotWords = !speechOff && collected.length >= 10;
+  if (anyDecoded && !speechOff && !gotWords) {
+    notice = 'No clear speech was found, so clips are ranked by loudness only and have no captions.';
+  }
+  const flatEnergy =
+    energyData.energy.length === 0 ||
+    Math.max(...energyData.energy) - Math.min(...energyData.energy) < 1e-6;
+  const evenSplit = flatEnergy && !gotWords;
+  if (evenSplit) notice = EVEN_SPLIT_NOTICE;
+  const moments = findMoments({
+    duration,
+    energy: energyData.energy,
+    energyStep: energyData.step,
+    words: gotWords ? collected : null,
+  });
+  return {
+    duration: Number(duration.toFixed(3)),
+    moments,
+    energy: energyData.energy,
+    transcript: gotWords,
+    evenSplit,
+    notice,
+  };
+}
+
 export async function analyzeHostedClip(
   blob: Blob,
   fallbackDuration: number,
 ): Promise<AnalysisResult> {
-  const arrayBuffer = await blob.arrayBuffer();
-  const decoded = await waitForAudioDecode(arrayBuffer);
+  const decoded = await waitForAudioDecode(await blob.arrayBuffer());
   let energyData: { energy: number[]; step: number };
   let words: WordTimestamp[] | null = null;
   let notice: string | undefined;
@@ -356,22 +1032,40 @@ export async function analyzeHostedClip(
     duration = decoded.duration;
     energyData = energyFromAudioBuffer(decoded);
     try {
-      const wav = encodeWav16kMono(decoded);
-      const result = await transcribeWav(wav);
-      if (result.configured === false) {
-        notice =
-          result.notice ||
-          'Speech-to-text is not connected, so this clip has loudness-ranked moments without captions.';
-      } else {
-        const valid = (Array.isArray(result.words) ? result.words : []).filter(
-          (w) =>
-            w &&
-            typeof w.word === 'string' &&
-            Number.isFinite(Number(w.start)) &&
-            Number.isFinite(Number(w.end)),
-        );
-        if (valid.length >= 10) {
-          words = valid;
+      const collected: WordTimestamp[] = [];
+      let speechOff = false;
+      const chunkCount = Math.max(1, Math.ceil(duration / TRANSCRIBE_CHUNK_SECONDS));
+      for (let index = 0; index < chunkCount; index += 1) {
+        const startSeconds = index * TRANSCRIBE_CHUNK_SECONDS;
+        const lengthSeconds = Math.min(TRANSCRIBE_CHUNK_SECONDS, duration - startSeconds);
+        if (lengthSeconds <= 0) break;
+        const wav = encodeWav16kMono(decoded, startSeconds, lengthSeconds);
+        const result = await transcribeWav(wav);
+        if (result.configured === false) {
+          notice =
+            result.notice ||
+            'Speech-to-text is not connected, so this clip has loudness-ranked moments without captions.';
+          speechOff = true;
+          break;
+        }
+        const valid = (Array.isArray(result.words) ? result.words : [])
+          .filter(
+            (w) =>
+              w &&
+              typeof w.word === 'string' &&
+              Number.isFinite(Number(w.start)) &&
+              Number.isFinite(Number(w.end)),
+          )
+          .map((w) => ({
+            ...w,
+            start: Number(w.start) + startSeconds,
+            end: Number(w.end) + startSeconds,
+          }));
+        collected.push(...valid);
+      }
+      if (!speechOff) {
+        if (collected.length >= 10) {
+          words = collected;
         } else {
           notice = 'No clear speech was found, so clips are ranked by loudness only and have no captions.';
         }
@@ -413,8 +1107,6 @@ export async function analyzeHostedClip(
 /* Browser MP4 export for the hosted preview                           */
 /* ------------------------------------------------------------------ */
 
-const OUT_W = 1080;
-const OUT_H = 1920;
 const FPS = 30;
 
 interface CaptionPreset {
@@ -502,68 +1194,117 @@ function setLetterSpacing(ctx: CanvasRenderingContext2D, value: string): void {
   if ('letterSpacing' in styled) styled.letterSpacing = value;
 }
 
-function drawRoundedBox(
+export function drawBackdrop(
   ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
   width: number,
   height: number,
-  radius: number,
+  style: BackdropStyle,
+  colorId: BackdropColorId,
+  patternId: BackdropPatternId,
+  createCanvas: () => HTMLCanvasElement = () => document.createElement('canvas'),
 ): void {
-  ctx.beginPath();
-  if (typeof ctx.roundRect === 'function') {
-    ctx.roundRect(x, y, width, height, radius);
-  } else {
-    ctx.rect(x, y, width, height);
-  }
-}
-
-function drawChip(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  position: 'left' | 'right',
-): void {
-  ctx.save();
-  setLetterSpacing(ctx, '0.4px');
-  ctx.font = '400 25px "Archivo Black", sans-serif';
-  ctx.textBaseline = 'middle';
-  const textWidth = ctx.measureText(text).width;
-  const padX = 14;
-  const boxHeight = 48;
-  const boxTop = 42;
-  const boxWidth = textWidth + padX * 2;
-  const boxLeft = position === 'left' ? 42 : OUT_W - 42 - boxWidth;
-  drawRoundedBox(ctx, boxLeft, boxTop, boxWidth, boxHeight, 8);
-  ctx.fillStyle = 'rgba(7, 8, 10, 0.64)';
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
-  ctx.lineWidth = 1;
-  ctx.stroke();
-  ctx.fillStyle = '#F6F4EF';
-  ctx.textAlign = 'left';
-  ctx.fillText(text, boxLeft + padX, boxTop + boxHeight / 2 + 1);
-  ctx.restore();
+  ctx.fillStyle = BACKDROP_COLORS[colorId].base;
+  ctx.fillRect(0, 0, width, height);
+  if (style !== 'pattern') return;
+  const tile = backdropPatternTile(Math.min(width, height));
+  const tilePixels = backdropTileRgba(colorId, style, patternId, tile);
+  const tileCanvas = createCanvas();
+  tileCanvas.width = tile;
+  tileCanvas.height = tile;
+  const tileCtx = tileCanvas.getContext('2d');
+  if (!tileCtx) return;
+  const image = tileCtx.createImageData(tile, tile);
+  image.data.set(tilePixels);
+  tileCtx.putImageData(image, 0, 0);
+  const pattern = ctx.createPattern(tileCanvas, 'repeat');
+  if (!pattern) return;
+  ctx.fillStyle = pattern;
+  ctx.fillRect(0, 0, width, height);
 }
 
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * clampNumber(t, 0, 1);
 }
 
+/** Draws the title header at the top center, matching the studio preview. */
+function drawHeader(
+  ctx: CanvasRenderingContext2D,
+  header: string,
+  width: number,
+  height: number,
+): void {
+  const lines = headerLines(header);
+  if (lines.length === 0) return;
+  const fontSize = fitHeaderFontSize(
+    lines,
+    width * HEADER_WIDTH,
+    Math.min(width, height) * HEADER_SIZE,
+    12,
+  );
+  const outline = Math.max(2, fontSize * 0.1);
+  const lineHeight = fontSize * 1.14;
+  const top = Math.round(height * HEADER_TOP);
+  ctx.save();
+  ctx.font = `400 ${fontSize}px "Archivo Black", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.miterLimit = 2;
+  for (let i = 0; i < lines.length; i++) {
+    const y = top + lineHeight * i;
+    ctx.save();
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+    ctx.shadowBlur = fontSize * 0.18;
+    ctx.shadowOffsetY = fontSize * 0.08;
+    ctx.lineWidth = outline * 2;
+    ctx.strokeStyle = '#07080A';
+    ctx.strokeText(lines[i], width / 2, y);
+    ctx.restore();
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillText(lines[i], width / 2, y);
+  }
+  ctx.restore();
+}
+
 function drawFrame(
   ctx: CanvasRenderingContext2D,
   video: HTMLVideoElement,
   options: {
-    layout: 'crop' | 'blur';
+    width: number;
+    height: number;
+    uiScale: number;
+    captionBottomPct: number;
+    layout: FrameLayout;
     focusX: number;
-    header: string;
-    score: number;
+    backdropStyle: BackdropStyle;
+    backdropColor: BackdropColorId;
+    backdropPattern: BackdropPatternId;
+    backdropMode: BackdropMode;
     cues: RenderCue[];
     captionStyle: CaptionStyleId;
     captionsOn: boolean;
+    header: string;
     relTime: number;
   },
 ): void {
-  const { layout, focusX, header, score, cues, captionStyle, captionsOn, relTime } = options;
+  const {
+    width: OUT_W,
+    height: OUT_H,
+    uiScale,
+    captionBottomPct,
+    layout,
+    focusX,
+    backdropStyle,
+    backdropColor,
+    backdropPattern,
+    backdropMode,
+    cues,
+    captionStyle,
+    captionsOn,
+    header,
+    relTime,
+  } = options;
   ctx.save();
   ctx.clearRect(0, 0, OUT_W, OUT_H);
   ctx.fillStyle = '#050607';
@@ -580,13 +1321,17 @@ function drawFrame(
       const dy = -(dh - OUT_H) / 2;
       ctx.drawImage(video, dx, dy, dw, dh);
     } else {
-      ctx.save();
-      ctx.filter = 'blur(32px) brightness(0.55) saturate(1.05)';
-      const bgScale = Math.max(OUT_W / vw, OUT_H / vh) * 1.16;
-      const bw = vw * bgScale;
-      const bh = vh * bgScale;
-      ctx.drawImage(video, (OUT_W - bw) / 2, (OUT_H - bh) / 2, bw, bh);
-      ctx.restore();
+      if (backdropMode === 'blur') {
+        ctx.save();
+        ctx.filter = 'blur(32px) brightness(0.55) saturate(1.05)';
+        const bgScale = Math.max(OUT_W / vw, OUT_H / vh) * 1.16;
+        const bw = vw * bgScale;
+        const bh = vh * bgScale;
+        ctx.drawImage(video, (OUT_W - bw) / 2, (OUT_H - bh) / 2, bw, bh);
+        ctx.restore();
+      } else if (backdropMode === 'color' || backdropMode === 'pattern') {
+        drawBackdrop(ctx, OUT_W, OUT_H, backdropStyle, backdropColor, backdropPattern);
+      }
       const fgScale = Math.min(OUT_W / vw, OUT_H / vh);
       const fw = vw * fgScale;
       const fh = vh * fgScale;
@@ -609,8 +1354,7 @@ function drawFrame(
   ctx.fillStyle = bottomShade;
   ctx.fillRect(0, OUT_H * 0.58, OUT_W, OUT_H * 0.42);
 
-  drawChip(ctx, header.replace(/\s+/g, ' ').trim() || `CLUTCH  /  HIGHLIGHT 01`, 'left');
-  drawChip(ctx, `SCORE ${clampNumber(Math.round(score), 0, 99)}`, 'right');
+  drawHeader(ctx, header, OUT_W, OUT_H);
 
   if (captionsOn && cues.length > 0) {
     const cue = cues.find((item) => relTime >= item.start && relTime < item.end);
@@ -627,7 +1371,8 @@ function drawFrame(
         ),
       );
       const scale = maxLineChars > lineMax + 1 ? Math.min(1, (lineMax + 1) / maxLineChars) : 1;
-      const fontSize = preset.size * scale;
+      const fontSize = preset.size * uiScale * scale;
+      const outline = Math.max(1, preset.outline * uiScale);
       const lineHeight = fontSize * 1.04;
       const sinceStart = relTime - cue.start;
       const untilEnd = cue.end - relTime;
@@ -646,7 +1391,7 @@ function drawFrame(
       ctx.lineCap = 'round';
       ctx.miterLimit = 2;
 
-      const bottomY = OUT_H - 430;
+      const bottomY = OUT_H - (OUT_H * captionBottomPct) / 100;
       const blockTop = bottomY - lineHeight * wordLines.length;
       ctx.translate(OUT_W / 2, bottomY);
       ctx.scale(pop, pop);
@@ -666,7 +1411,7 @@ function drawFrame(
           ctx.shadowColor = 'rgba(0, 0, 0, 0.5)';
           ctx.shadowBlur = 10;
           ctx.shadowOffsetY = 6;
-          ctx.lineWidth = preset.outline * 2;
+          ctx.lineWidth = outline * 2;
           ctx.strokeStyle = '#07080A';
           ctx.strokeText(word, x, lineY);
           ctx.restore();
@@ -747,6 +1492,10 @@ export async function renderClipInBrowser(
     throw new Error('This browser cannot render video. Use a recent Chrome, Edge, or Safari.');
   }
 
+  const plan = planFrameExport(request);
+  const outW = plan.width;
+  const outH = plan.height;
+
   const video = document.createElement('video');
   video.src = sourceUrl;
   video.playsInline = true;
@@ -757,8 +1506,8 @@ export async function renderClipInBrowser(
   document.body.appendChild(video);
 
   const canvas = document.createElement('canvas');
-  canvas.width = OUT_W;
-  canvas.height = OUT_H;
+  canvas.width = outW;
+  canvas.height = outH;
   const ctx = canvas.getContext('2d', { alpha: false });
   let audioContext: AudioContext | null = null;
   let stream: MediaStream | null = null;
@@ -805,7 +1554,18 @@ export async function renderClipInBrowser(
     const start = clampNumber(request.start, 0, Math.max(0, duration));
     const end = clampNumber(request.end, start, Math.max(start, duration));
     const clipDuration = Math.max(0.1, end - start);
-    const layout = request.layout === 'blur' ? 'blur' : 'crop';
+    if (clipDuration < MIN_CLIP_SECONDS || clipDuration > MAX_CLIP_SECONDS) {
+      throw new Error(
+        `Pick a clip between ${MIN_CLIP_SECONDS} and ${MAX_CLIP_SECONDS} seconds long.`,
+      );
+    }
+    const {
+      layout,
+      backdrop: backdropStyle,
+      backdropColor,
+      backdropPattern,
+      backdropMode,
+    } = plan;
     const focusX = clampNumber(Number.isFinite(request.focusX) ? request.focusX : 0.5, 0, 1);
     const captionStyle: CaptionStyleId =
       request.captionStyle === 'clean' || request.captionStyle === 'flare'
@@ -813,8 +1573,7 @@ export async function renderClipInBrowser(
         : 'punch';
     const cues = buildRenderCues(request.cues ?? [], start, clipDuration);
     const captionsOn = request.captions === true && cues.length > 0;
-    const header = typeof request.header === 'string' ? request.header.trim() : '';
-    const score = clampNumber(Math.round(Number(request.score) || 0), 0, 99);
+    const header = request.header ?? '';
 
     try {
       await Promise.all([
@@ -831,13 +1590,20 @@ export async function renderClipInBrowser(
 
     const draw = (absTime: number) => {
       drawFrame(ctx, video, {
+        width: outW,
+        height: outH,
+        uiScale: plan.scale,
+        captionBottomPct: plan.captionBottomPct,
         layout,
         focusX,
-        header,
-        score,
+        backdropStyle,
+        backdropColor,
+        backdropPattern,
+        backdropMode,
         cues,
         captionStyle,
         captionsOn,
+        header,
         relTime: clampNumber(absTime - start, 0, clipDuration),
       });
     };
@@ -892,7 +1658,7 @@ export async function renderClipInBrowser(
       };
       const timer = window.setTimeout(
         () => fail(new Error('The export timed out. Try again with a shorter clip.')),
-        Math.ceil(clipDuration * 1000) + 20000,
+        Math.ceil(clipDuration * 1000) + 30000,
       );
       const tick = () => {
         if (settled) return;

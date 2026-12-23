@@ -720,17 +720,46 @@ async function handlePost(req: NextRequest): Promise<Response> {
   }
   const targets = await parseRelayTargets(links as string[]);
   if (targets instanceof Response) return targets;
-  const results = await fetchRelayTargets(targets);
-  const frames = encodeFrames(results);
-  if (8 + frames.byteLength > MAX_BATCH_BYTES) {
-    return jsonError('This live segment batch is too large.', 413);
-  }
-  const out = new Uint8Array(8 + frames.byteLength);
-  const view = new DataView(out.buffer);
-  out.set([0x43, 0x4c, 0x42, 0x31], 0);
-  view.setUint32(4, results.length, false);
-  out.set(frames, 8);
-  return new Response(out.buffer, {
+  return streamSegmentFrames(targets);
+}
+
+/**
+ * Streams segment frames as they arrive. Holding a whole batch in memory
+ * made the Worker fail on large VOD chunks, so keep only two fetches in
+ * flight and send each frame at once.
+ */
+function streamSegmentFrames(targets: RelayTarget[]): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const header = new Uint8Array(8);
+      header.set([0x43, 0x4c, 0x42, 0x31], 0);
+      new DataView(header.buffer).setUint32(4, targets.length, false);
+      controller.enqueue(header);
+      const pending = new Map<number, Promise<Uint8Array | null>>();
+      const startFetch = (index: number) => {
+        if (index < targets.length && !pending.has(index)) {
+          pending.set(index, fetchBatchSegment(targets[index]));
+        }
+      };
+      try {
+        for (let i = 0; i < targets.length; i += 1) {
+          startFetch(i);
+          startFetch(i + 1);
+          const body = await pending.get(i);
+          pending.delete(i);
+          const frameHeader = new Uint8Array(5);
+          frameHeader[0] = body ? 0 : 1;
+          new DataView(frameHeader.buffer).setUint32(1, body ? body.byteLength : 0, false);
+          controller.enqueue(frameHeader);
+          if (body) controller.enqueue(body);
+        }
+        controller.close();
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+  });
+  return new Response(stream, {
     status: 200,
     headers: {
       'Content-Type': 'application/octet-stream',

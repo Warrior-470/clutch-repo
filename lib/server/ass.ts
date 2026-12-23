@@ -4,6 +4,13 @@ import {
   clampNumber,
   splitCueLines,
 } from '@/lib/captions';
+import {
+  HEADER_SIZE,
+  HEADER_TOP,
+  HEADER_WIDTH,
+  fitHeaderFontSize,
+  headerLines,
+} from '@/lib/header';
 import type { CaptionStyleId, Cue } from '@/lib/types';
 
 interface CaptionPreset {
@@ -82,26 +89,49 @@ interface BuildAssOptions {
   clipEnd: number;
   cues: Cue[];
   styleId: CaptionStyleId;
-  rank: number;
-  score: number;
-  /** Top header text. Defaults to "CLUTCH  /  HIGHLIGHT NN". */
+  /** Output frame size. Defaults to 1080x1920. */
+  width?: number;
+  height?: number;
+  /** Size scale for captions. Defaults to 1. */
+  scale?: number;
+  /** Caption block distance from the bottom edge, in percent of height. */
+  bottomPct?: number;
+  /** Title header shown at the top of the clip. Empty means no header. */
   header?: string;
 }
 
 /**
- * Builds a styled ASS subtitle file for a 1080x1920 clip. Captions use
+ * Builds a styled ASS subtitle file for the chosen clip frame. Captions use
  * balanced short lines, one accented keyword and a quick pop-in animation.
  */
 export function buildAss(options: BuildAssOptions): string {
-  const { clipStart, clipEnd, styleId, rank, score } = options;
+  const { clipStart, clipEnd, styleId } = options;
   const preset = PRESETS[styleId] ?? PRESETS.punch;
   const lineMax = CAPTION_LINE_MAX[styleId] ?? CAPTION_LINE_MAX.punch;
+  const width = options.width ?? 1080;
+  const height = options.height ?? 1920;
+  const uiScale = options.scale ?? 1;
+  const bottomPct = options.bottomPct ?? 22.4;
+  const fontSize = Math.max(1, preset.size * uiScale);
+  const outline = Math.max(0.5, preset.outline * uiScale);
+  const shadow = Math.max(0, preset.shadow * uiScale);
+  const spacing = Math.max(0, preset.spacing * uiScale);
+  const marginV = Math.round((height * bottomPct) / 100);
+  const capMargin = Math.round(80 * uiScale);
   const clipDuration = Math.max(0.2, clipEnd - clipStart);
+  const headerText = headerLines(options.header);
+  const headerFont = fitHeaderFontSize(
+    headerText,
+    width * HEADER_WIDTH,
+    Math.min(width, height) * HEADER_SIZE,
+    12,
+  );
+  const headerOutline = Math.max(1, headerFont * 0.1);
+  const headerMarginV = Math.round(height * HEADER_TOP);
   const primary = `${assColor(preset.primary)}&`;
   const accent = `${assColor(preset.accent)}&`;
   const outlineColor = `${assColor('#000000', 0)}&`;
   const shadowColor = `${assColor('#000000', 0x66)}&`;
-  const boxColor = `${assColor('#050607', 0x6b)}&`;
 
   // Cues arrive validated from the export route. Convert them to clip time.
   const cleanCues = options.cues
@@ -140,7 +170,7 @@ export function buildAss(options: BuildAssOptions): string {
       ),
     );
     const scale = maxLineChars > lineMax + 1 ? Math.min(1, (lineMax + 1) / maxLineChars) : 1;
-    const fsTag = scale < 0.99 ? `\\fs${Math.round(preset.size * scale)}` : '';
+    const fsTag = scale < 0.99 ? `\\fs${Math.round(fontSize * scale)}` : '';
 
     const renderLine = (line: number[]) =>
       line
@@ -157,36 +187,30 @@ export function buildAss(options: BuildAssOptions): string {
     lastEnd = ce;
   }
 
-  const safeRank = clampNumber(Math.round(Number.isFinite(rank) ? rank : 1), 1, 99);
-  const safeScore = clampNumber(Math.round(Number.isFinite(score) ? score : 0), 0, 99);
-  const customHeader = options.header?.trim();
-  const headerLabel = customHeader
-    ? escapeAss(customHeader)
-    : `CLUTCH  /  HIGHLIGHT ${String(safeRank).padStart(2, '0')}`;
-  const scoreLabel = `SCORE ${safeScore}`;
-  const headerEvents = [
-    `Dialogue: 0,${assTime(0)},${assTime(clipDuration)},Header,,0,0,0,,{\\an7\\pos(56,56)}${headerLabel}`,
-    `Dialogue: 0,${assTime(0)},${assTime(clipDuration)},Header,,0,0,0,,{\\an9\\pos(1024,56)}${scoreLabel}`,
-  ];
+  if (headerText.length > 0) {
+    const text = headerText.map((line) => escapeAss(line)).join('\\N');
+    lines.push(
+      `Dialogue: 0,${assTime(0)},${assTime(clipDuration)},Header,,0,0,0,,{\\an8\\fad(80,120)}${text}`,
+    );
+  }
 
   return [
     '[Script Info]',
     'Title: Clutch clip',
     'ScriptType: v4.00+',
-    'PlayResX: 1080',
-    'PlayResY: 1920',
+    `PlayResX: ${width}`,
+    `PlayResY: ${height}`,
     'WrapStyle: 2',
     'ScaledBorderAndShadow: yes',
     'YCbCr Matrix: TV.709',
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: Cap,${preset.font},${preset.size},${primary},${accent},${outlineColor},${shadowColor},0,0,0,0,100,100,${preset.spacing},0,1,${preset.outline},${preset.shadow},2,80,80,430,1`,
-    `Style: Header,Archivo Black,25,${primary},${primary},${boxColor},${shadowColor},0,0,0,0,100,100,0.4,0,3,14,0,7,0,0,0,1`,
+    `Style: Cap,${preset.font},${fontSize.toFixed(1)},${primary},${accent},${outlineColor},${shadowColor},0,0,0,0,100,100,${spacing.toFixed(2)},0,1,${outline.toFixed(2)},${shadow.toFixed(2)},2,${capMargin},${capMargin},${marginV},1`,
+    `Style: Header,Archivo Black,${headerFont.toFixed(1)},${primary},${primary},${outlineColor},${shadowColor},0,0,0,0,100,100,0,0,1,${headerOutline.toFixed(2)},${Math.max(0, headerOutline * 0.45).toFixed(2)},8,${capMargin},${capMargin},${headerMarginV},1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
-    ...headerEvents,
     ...lines,
     '',
   ].join('\n');

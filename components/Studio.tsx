@@ -1,14 +1,22 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
-import { CircleAlert, Radio, RotateCcw, Scissors, Trash2, Upload, X } from 'lucide-react';
+import { CircleAlert, Link2, Radio, RotateCcw, Scissors, Trash2, Upload, X } from 'lucide-react';
 import ClipPreview from './ClipPreview';
 import ClipSettings from './ClipSettings';
+import { PublishHistory } from './PublishHistory';
 import LiveBar from './LiveBar';
 import MomentsList from './MomentsList';
 import Timeline, { type TimelineClip } from './Timeline';
 import TwitchWatch from './TwitchWatch';
-import { DeleteClipModal, ExportModal, LiveModal, UploadModal } from './Modals';
+import {
+  DeleteClipModal,
+  ExportModal,
+  LiveModal,
+  UploadModal,
+  VodModal,
+  type VodDraft,
+} from './Modals';
 import { useClipExport } from '@/lib/client/useClipExport';
 import { useClipPlayback } from '@/lib/client/useClipPlayback';
 import { useLiveCapture } from '@/lib/client/useLiveCapture';
@@ -20,7 +28,7 @@ import {
   saveClipEdits,
 } from '@/lib/client/clip-edits';
 import { demoMoments, demoSource, loadDemoVideoUrl } from '@/lib/demo';
-import { clampNumber, defaultClipHeader, formatClipLength, formatTime } from '@/lib/captions';
+import { clampNumber, formatClipLength, formatTime } from '@/lib/captions';
 import { LIVE_AUTO_HISTORY_LIMIT, LIVE_MAX_SESSIONS } from '@/lib/live';
 import {
   MAX_CLIP_SECONDS,
@@ -28,11 +36,13 @@ import {
   type CaptionStyleId,
   type ClipRange,
   type ExportRequest,
-  type FrameLayout,
   type Moment,
   type StreamSource,
 } from '@/lib/types';
 import { UPLOAD_ACCEPT } from '@/lib/upload';
+import { HEADER_MAX_CHARS, normalizeHeader } from '@/lib/header';
+import { ASPECT_RATIOS, DEFAULT_FRAME_SETTINGS, type FrameSettings } from '@/lib/frames';
+import type { VodRange } from '@/lib/vod';
 
 const FIRST_MOMENT = demoMoments[0];
 const INITIAL_TIME = FIRST_MOMENT.start + Math.min(2.2, (FIRST_MOMENT.end - FIRST_MOMENT.start) * 0.25);
@@ -92,12 +102,14 @@ export default function Studio() {
   const [headers, setHeaders] = useState<Record<string, string>>({});
   const [trims, setTrims] = useState<Record<string, ClipRange>>({});
   const [styleId, setStyleId] = useState<CaptionStyleId>('punch');
-  const [layout, setLayout] = useState<FrameLayout>('crop');
+  const [frame, setFrame] = useState<FrameSettings>(DEFAULT_FRAME_SETTINGS);
   const [focusX, setFocusX] = useState(0.5);
   const [captionsOn, setCaptionsOn] = useState(true);
   const [editsReadyKey, setEditsReadyKey] = useState<string | null>(null);
   const [noticeDismissed, setNoticeDismissed] = useState(false);
   const [liveModalOpen, setLiveModalOpen] = useState(false);
+  const [vodModalOpen, setVodModalOpen] = useState(false);
+  const [vodDraft, setVodDraft] = useState<VodDraft>({ url: '', start: '', length: '' });
   const [autoHistory, setAutoHistory] = useState<AutoClipEntry[]>([]);
   const [pendingDelete, setPendingDelete] = useState<DeleteTarget | null>(null);
   const [deletingClip, setDeletingClip] = useState(false);
@@ -143,7 +155,9 @@ export default function Studio() {
   const clipStart = activeTrim ? activeTrim.start : selectedMoment.start;
   const clipEnd = activeTrim ? activeTrim.end : selectedMoment.end;
   const clipTitle = titles[selectedMoment.id] ?? selectedMoment.title;
-  const clipHeader = headers[selectedMoment.id] ?? defaultClipHeader(selectedIndex + 1);
+  // The header follows the clip title until the user edits or clears it.
+  const headerValue = headers[selectedMoment.id] ?? clipTitle.slice(0, HEADER_MAX_CHARS);
+  const clipHeader = normalizeHeader(headerValue);
   const hasCues = selectedMoment.cues.length > 0;
   const activeCaptions = captionsOn && hasCues;
 
@@ -216,7 +230,8 @@ export default function Studio() {
     source: previewSource,
     clipStart,
     clipEnd,
-    layout,
+    layout: frame.layout,
+    backdropStyle: frame.backdrop,
     initialTime: INITIAL_TIME,
     onBlockedPlay: handleBlockedPlay,
   });
@@ -236,7 +251,17 @@ export default function Studio() {
       setHeaders(saved?.headers ?? {});
       setTrims(saved?.trims ?? {});
       setStyleId(saved?.styleId ?? 'punch');
-      setLayout(saved?.layout ?? 'crop');
+      setFrame(
+        saved
+          ? {
+              aspectRatio: saved.aspectRatio,
+              layout: saved.layout,
+              backdrop: saved.backdrop,
+              backdropColor: saved.backdropColor,
+              backdropPattern: saved.backdropPattern,
+            }
+          : DEFAULT_FRAME_SETTINGS,
+      );
       setFocusX(saved?.focusX ?? 0.5);
       setCaptionsOn(saved?.captionsOn ?? true);
       setEditsReadyKey(key);
@@ -285,12 +310,23 @@ export default function Studio() {
       headers,
       trims,
       styleId,
-      layout,
+      ...frame,
       focusX,
       captionsOn,
       selectedId,
     });
-  }, [editsKey, editsReadyKey, titles, headers, trims, styleId, layout, focusX, captionsOn, selectedId]);
+  }, [
+    editsKey,
+    editsReadyKey,
+    titles,
+    headers,
+    trims,
+    styleId,
+    frame,
+    focusX,
+    captionsOn,
+    selectedId,
+  ]);
 
   const markClipEdited = useCallback(() => {
     autoReplaceSessionIdRef.current = null;
@@ -300,6 +336,7 @@ export default function Studio() {
     uploadState,
     savedUploads,
     startUpload,
+    startVodLink,
     closeUpload,
     leaveUpload,
     openSavedUpload,
@@ -395,6 +432,7 @@ export default function Studio() {
     uploadState.phase !== 'idle' ||
     exportState.phase !== 'idle' ||
     liveModalOpen ||
+    vodModalOpen ||
     pendingDelete !== null;
 
   // While a dialog is open the page behind it is inert. Playback pauses, the
@@ -432,13 +470,16 @@ export default function Studio() {
     [selectedMoment.id, moments, trims, pausePlayback, seekPlayback, markClipEdited],
   );
 
-  const handleLayoutChange = useCallback(
-    (next: FrameLayout) => {
-      if (next === layout) return;
+  const updateFrame = useCallback(
+    (patch: Partial<FrameSettings>) => {
+      const changed = (Object.keys(patch) as Array<keyof FrameSettings>).some(
+        (key) => patch[key] !== frame[key],
+      );
+      if (!changed) return;
       markClipEdited();
-      setLayout(next);
+      setFrame((current) => ({ ...current, ...patch }));
     },
-    [layout, markClipEdited],
+    [frame, markClipEdited],
   );
 
   const handleStyleChange = useCallback(
@@ -473,28 +514,6 @@ export default function Studio() {
     [selectedMoment.id, markClipEdited],
   );
 
-  const handleHeaderChange = useCallback(
-    (value: string) => {
-      markClipEdited();
-      setHeaders((previous) => ({ ...previous, [selectedMoment.id]: value.slice(0, 32) }));
-    },
-    [selectedMoment.id, markClipEdited],
-  );
-
-  const handleHeaderBlur = useCallback(() => {
-    setHeaders((previous) => {
-      const raw = previous[selectedMoment.id];
-      if (raw === undefined) return previous;
-      const trimmed = raw.replace(/\s+/g, ' ').trim();
-      if (!trimmed) {
-        const next = { ...previous };
-        delete next[selectedMoment.id];
-        return next;
-      }
-      return raw === trimmed ? previous : { ...previous, [selectedMoment.id]: trimmed };
-    });
-  }, [selectedMoment.id]);
-
   const handleTitleBlur = useCallback(() => {
     setTitles((previous) => {
       const raw = previous[selectedMoment.id];
@@ -506,6 +525,26 @@ export default function Studio() {
         return next;
       }
       return raw === trimmed ? previous : { ...previous, [selectedMoment.id]: trimmed };
+    });
+  }, [selectedMoment.id]);
+
+  const handleHeaderChange = useCallback(
+    (value: string) => {
+      markClipEdited();
+      setHeaders((previous) => ({
+        ...previous,
+        [selectedMoment.id]: value.slice(0, HEADER_MAX_CHARS),
+      }));
+    },
+    [selectedMoment.id, markClipEdited],
+  );
+
+  const handleHeaderBlur = useCallback(() => {
+    setHeaders((previous) => {
+      const raw = previous[selectedMoment.id];
+      if (raw === undefined) return previous;
+      const clean = normalizeHeader(raw);
+      return raw === clean ? previous : { ...previous, [selectedMoment.id]: clean };
     });
   }, [selectedMoment.id]);
 
@@ -642,6 +681,27 @@ export default function Studio() {
     setLiveModalOpen(false);
   }, [cancelStart]);
 
+  const openVodModal = useCallback(() => {
+    const active = document.activeElement;
+    modalOpenerRef.current =
+      active instanceof HTMLElement && active !== document.body ? active : importButtonRef.current;
+    setVodDraft({ url: '', start: '', length: '' });
+    setVodModalOpen(true);
+  }, []);
+
+  const closeVodModal = useCallback(() => {
+    setVodModalOpen(false);
+  }, []);
+
+  const handleCheckVod = useCallback(
+    (url: string, range: VodRange | null, draft: VodDraft) => {
+      setVodDraft(draft);
+      setVodModalOpen(false);
+      void startVodLink(url, range);
+    },
+    [startVodLink],
+  );
+
   const handleStartLive = useCallback(
     (request: { kind: 'twitch' | 'url'; value: string; autoClip: boolean }) => {
       void startLive(request);
@@ -650,9 +710,15 @@ export default function Studio() {
   );
 
   const retryUpload = useCallback(() => {
+    const wasVod = Boolean(uploadState.vod);
     closeUpload();
+    if (wasVod) {
+      modalOpenerRef.current = importButtonRef.current;
+      setVodModalOpen(true);
+      return;
+    }
     openFilePicker();
-  }, [closeUpload, openFilePicker]);
+  }, [closeUpload, openFilePicker, uploadState.vod]);
 
   const handleExport = useCallback(() => {
     const active = document.activeElement;
@@ -663,16 +729,15 @@ export default function Studio() {
       uploadId: source.uploadId,
       start: clipStart,
       end: clipEnd,
-      layout,
+      ...frame,
       focusX,
       captions: activeCaptions,
       captionStyle: styleId,
       cues: selectedMoment.cues,
       title: clipTitle.trim() || selectedMoment.title,
-      videoUrl: source.kind === 'demo' ? previewSource.videoUrl || source.videoUrl : source.videoUrl,
       header: clipHeader,
+      videoUrl: source.kind === 'demo' ? previewSource.videoUrl || source.videoUrl : source.videoUrl,
       rank: selectedIndex + 1,
-      score: selectedMoment.score,
     };
     void runExport(request);
   }, [
@@ -682,7 +747,7 @@ export default function Studio() {
     previewSource.videoUrl,
     clipStart,
     clipEnd,
-    layout,
+    frame,
     focusX,
     activeCaptions,
     styleId,
@@ -738,6 +803,7 @@ export default function Studio() {
           ? 'Speech transcribed'
           : 'Loudness ranked';
   const exportTail = activeCaptions ? 'captions baked in, ready to post.' : 'ready to post.';
+  const ratioMeta = ASPECT_RATIOS[frame.aspectRatio];
 
   return (
     <div className="app" data-clutch-build={process.env.NEXT_PUBLIC_CLUTCH_BUILD ?? 'dev'}>
@@ -789,6 +855,15 @@ export default function Studio() {
                 </span>
               </button>
               <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={openVodModal}
+                aria-label="Check a VOD link"
+              >
+                <Link2 size={16} aria-hidden="true" />
+                <span>VOD link</span>
+              </button>
+              <button
                 ref={importButtonRef}
                 type="button"
                 className="btn btn-light"
@@ -826,9 +901,12 @@ export default function Studio() {
                 {source.kind === 'demo' ? 'Ranked grind' : shortTitle}, <em>distilled.</em>
               </h1>
               <p className="hero-sub">
-                Clutch finds the moments worth replaying, then frames them for the feed. Nine by sixteen,{' '}
-                {exportTail}
+                Clutch finds the moments worth replaying, then frames them for the feed.{' '}
+                {frame.aspectRatio}, {exportTail}
               </p>
+              <div className="publish-history-launch">
+                <PublishHistory />
+              </div>
             </div>
 
             <div className="hero-stats" aria-label="Stream summary">
@@ -979,17 +1057,16 @@ export default function Studio() {
               clipStart={clipStart}
               clipEnd={clipEnd}
               captionStyle={styleId}
-              header={clipHeader}
-              layout={layout}
+              frame={frame}
               focusX={focusX}
               captionsOn={activeCaptions}
+              header={clipHeader}
               absTime={absTime}
               isPlaying={isPlaying}
               isMuted={isMuted}
               videoReady={videoReady}
               videoError={videoError}
               rank={selectedIndex + 1}
-              score={selectedMoment.score}
               videoRef={videoRef}
               bgVideoRef={bgVideoRef}
               onLoadedMetadata={handleVideoReady}
@@ -1001,24 +1078,24 @@ export default function Studio() {
 
             <ClipSettings
               moment={selectedMoment}
-              header={clipHeader}
               recommendedTitles={selectedMoment.recommendedTitles ?? [selectedMoment.title]}
               recommendedHeaders={selectedMoment.recommendedHeaders ?? []}
               title={clipTitle}
+              header={headerValue}
               clipStart={clipStart}
               clipEnd={clipEnd}
               duration={source.duration}
               captionStyle={styleId}
-              layout={layout}
+              frame={frame}
               focusX={focusX}
               captionsOn={activeCaptions}
               hasCues={hasCues}
               exporting={exportState.phase === 'working'}
               onTitleChange={handleTitleChange}
+              onTitleBlur={handleTitleBlur}
               onHeaderChange={handleHeaderChange}
               onHeaderBlur={handleHeaderBlur}
-              onTitleBlur={handleTitleBlur}
-              onLayoutChange={handleLayoutChange}
+              onFrameChange={updateFrame}
               onFocusChange={handleFocusChange}
               onStyleChange={handleStyleChange}
               onToggleCaptions={handleToggleCaptions}
@@ -1038,7 +1115,9 @@ export default function Studio() {
           />
 
           <footer className="page-foot">
-            <span>Clutch cuts 9:16 clips at 1080×1920.</span>
+            <span>
+              Clutch cuts {frame.aspectRatio} clips at {ratioMeta.width}×{ratioMeta.height}.
+            </span>
             <span>
               {source.transcript
                 ? 'The preview is a live draft. Export renders an MP4 with captions burned in.'
@@ -1049,6 +1128,12 @@ export default function Studio() {
       </div>
 
       <UploadModal state={uploadState} onClose={closeUpload} onRetry={retryUpload} />
+      <VodModal
+        open={vodModalOpen}
+        initialDraft={vodDraft}
+        onCheck={handleCheckVod}
+        onClose={closeVodModal}
+      />
       <ExportModal state={exportState} onClose={closeExportModal} onRetry={retryExport} />
       <LiveModal
         open={liveModalOpen}

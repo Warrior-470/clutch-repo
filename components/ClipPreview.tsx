@@ -10,7 +10,13 @@ import {
   splitCueLines,
 } from '@/lib/captions';
 import { DEMO_POSTER } from '@/lib/demo';
-import type { CaptionStyleId, Cue, FrameLayout, StreamSource } from '@/lib/types';
+import { HEADER_SIZE, HEADER_TOP, HEADER_WIDTH, fitHeaderFontSize, headerLines } from '@/lib/header';
+import {
+  ASPECT_RATIOS,
+  backdropBackgroundCss,
+  type FrameSettings,
+} from '@/lib/frames';
+import type { CaptionStyleId, Cue, StreamSource } from '@/lib/types';
 
 interface ClipPreviewProps {
   source: StreamSource;
@@ -18,17 +24,16 @@ interface ClipPreviewProps {
   clipStart: number;
   clipEnd: number;
   captionStyle: CaptionStyleId;
-  header: string;
-  layout: FrameLayout;
+  frame: FrameSettings;
   focusX: number;
   captionsOn: boolean;
+  header: string;
   absTime: number;
   isPlaying: boolean;
   isMuted: boolean;
   videoReady: boolean;
   videoError: string | null;
   rank: number;
-  score: number;
   videoRef: RefObject<HTMLVideoElement | null>;
   bgVideoRef: RefObject<HTMLVideoElement | null>;
   onLoadedMetadata: () => void;
@@ -44,17 +49,16 @@ export default function ClipPreview({
   clipStart,
   clipEnd,
   captionStyle,
-  header,
-  layout,
+  frame,
   focusX,
   captionsOn,
+  header,
   absTime,
   isPlaying,
   isMuted,
   videoReady,
   videoError,
   rank,
-  score,
   videoRef,
   bgVideoRef,
   onLoadedMetadata,
@@ -64,6 +68,22 @@ export default function ClipPreview({
   onScrub,
 }: ClipPreviewProps) {
   const isDemo = source.kind === 'demo';
+  const { aspectRatio, layout, backdrop: backdropStyle, backdropColor, backdropPattern } = frame;
+  const ratioMeta = ASPECT_RATIOS[aspectRatio];
+  const showBlurBg = layout === 'fit' && backdropStyle === 'blur';
+  const backdropCss =
+    layout === 'fit' && backdropStyle !== 'blur'
+      ? backdropBackgroundCss(backdropStyle, backdropColor, backdropPattern)
+      : undefined;
+  const phoneStyle = {
+    '--ratio-w': ratioMeta.width,
+    '--ratio-h': ratioMeta.height,
+    '--ratio-pw': `calc(var(--pw-base) * ${ratioMeta.previewWidthFactor})`,
+    '--width-factor': ratioMeta.width / ratioMeta.height,
+    '--height-factor': ratioMeta.height / ratioMeta.width,
+    '--unit-factor': Math.min(1, (0.5625 * ratioMeta.height) / ratioMeta.width),
+    '--caption-bottom': `${ratioMeta.captionBottomPct}%`,
+  } as CSSProperties;
   const clipLength = Math.max(0.1, clipEnd - clipStart);
   const relTime = clampNumber(absTime - clipStart, 0, clipLength);
   const progress = (relTime / clipLength) * 100;
@@ -71,18 +91,17 @@ export default function ClipPreview({
   const cue = captionsOn && cues.length > 0 ? activeCue(cues, absTime) : null;
   const visibleCue = cue && cue.end > clipStart + 0.02 && cue.start < clipEnd - 0.02 ? cue : null;
   const cueLines = visibleCue ? splitCueLines(visibleCue.words, captionStyle) : [];
+  const headerText = headerLines(header);
+  const headerSize = fitHeaderFontSize(headerText, HEADER_WIDTH, HEADER_SIZE, 0.02);
   const maxChars = CAPTION_STYLE_META[captionStyle].oneLineMax;
   const compact = cueLines.some(
     (line) => line.reduce((sum, idx) => sum + (visibleCue?.words[idx]?.length ?? 0) + 1, -1) > maxChars + 1,
   );
 
   const scrubStyle = { '--fill': `${progress}%` } as CSSProperties;
-  const headerParts = header.split(' / ');
-  const headerBrand = headerParts[0] || 'CLUTCH';
-  const headerLabel = headerParts.slice(1).join(' / ');
 
   return (
-    <section className="stage-col" aria-label="Vertical clip preview">
+    <section className="stage-col" aria-label={`${aspectRatio} clip preview`}>
       <div className="stage-card card">
         <div className="stage-head">
           <div className="stage-head-left">
@@ -92,16 +111,18 @@ export default function ClipPreview({
             <span className="stage-sub">Highlight {String(rank).padStart(2, '0')}</span>
           </div>
           <div className="stage-head-right">
-            <span className="meta-chip">9:16</span>
-            <span className="meta-chip meta-chip-dim">1080 × 1920</span>
+            <span className="meta-chip">{aspectRatio}</span>
+            <span className="meta-chip meta-chip-dim">
+              {ratioMeta.width} × {ratioMeta.height}
+            </span>
           </div>
         </div>
 
-        <div className={`stage-body layout-${layout}`}>
+        <div className="stage-body">
           <div className="stage-orbit stage-orbit-a" aria-hidden="true" />
           <div className="stage-orbit stage-orbit-b" aria-hidden="true" />
 
-          <div className={`phone${videoError ? ' has-error' : ''}`}>
+          <div className={`phone${videoError ? ' has-error' : ''}`} style={phoneStyle}>
             <div className="phone-screen">
               {videoError ? (
                 <div className="phone-error">
@@ -113,7 +134,7 @@ export default function ClipPreview({
                 </div>
               ) : (
                 <>
-                  {layout === 'blur' && source.videoUrl && (
+                  {showBlurBg && source.videoUrl && (
                     <video
                       key={`bg-${source.videoUrl}`}
                       ref={bgVideoRef}
@@ -129,16 +150,26 @@ export default function ClipPreview({
                       aria-hidden="true"
                     />
                   )}
+                  {backdropCss && (
+                    <div
+                      className="phone-backdrop"
+                      style={{ background: backdropCss }}
+                      aria-hidden="true"
+                    />
+                  )}
                   <video
                     key={`fg-${source.videoUrl}`}
                     ref={videoRef}
-                    className={`phone-video phone-video-fg${layout === 'blur' ? ' is-contained' : ''}`}
+                    className={`phone-video phone-video-fg${layout === 'fit' ? ' is-contained' : ''}`}
                     src={source.videoUrl || undefined}
                     playsInline
                     preload="auto"
                     poster={isDemo ? DEMO_POSTER : undefined}
                     muted={isMuted}
-                    style={{ objectPosition: `${focusX * 100}% 50%` }}
+                    style={{
+                      objectPosition:
+                        layout === 'crop' ? `${focusX * 100}% 50%` : '50% 50%',
+                    }}
                     onLoadedMetadata={onLoadedMetadata}
                     onLoadedData={onLoadedMetadata}
                     onCanPlay={onLoadedMetadata}
@@ -149,22 +180,22 @@ export default function ClipPreview({
                   <div className="phone-shade phone-shade-top" aria-hidden="true" />
                   <div className="phone-shade phone-shade-bottom" aria-hidden="true" />
 
-                  <div className="phone-top">
-                    <span className="clip-brand">
-                      <Scissors size={11} strokeWidth={3} aria-hidden="true" />
-                      <span>{headerBrand}</span>
-                      {headerLabel ? (
-                        <>
-                          <i>/</i>
-                          <span>{headerLabel}</span>
-                        </>
-                      ) : null}
-                    </span>
-                    <span className="clip-score">
-                      <i aria-hidden="true" />
-                      SCORE {score}
-                    </span>
-                  </div>
+                  {headerText.length > 0 && (
+                    <div
+                      className="phone-header"
+                      style={{
+                        top: `${HEADER_TOP * 100}%`,
+                        fontSize: `calc(var(--unit) * ${headerSize.toFixed(4)})`,
+                      }}
+                      aria-label={`Title header: ${header}`}
+                    >
+                      {headerText.map((line, index) => (
+                        <span key={index} className="header-line">
+                          {line}
+                        </span>
+                      ))}
+                    </div>
+                  )}
 
                   {visibleCue && cueLines.length > 0 && (
                     <div

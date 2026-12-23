@@ -12,7 +12,7 @@ import {
 } from '@/lib/server/media';
 import { readUpload } from '@/lib/server/uploads';
 import { isWorkersRuntime } from '@/lib/server/runtime';
-import { transcribeWithDeepgram } from '@/lib/server/deepgram';
+import { getDeepgramApiKey, transcribeWithDeepgram } from '@/lib/server/deepgram';
 import { findMoments } from '@/lib/highlights';
 import type { AnalysisResult, WordTimestamp } from '@/lib/types';
 import { isUploadId } from '@/lib/upload';
@@ -77,7 +77,7 @@ export async function POST(req: NextRequest) {
         const audio = await readFile(wavPath);
         energyData = computeEnergyFromWav(audio, duration);
 
-        const key = process.env.DEEPGRAM_API_KEY?.trim();
+        const key = getDeepgramApiKey();
         if (key) {
           try {
             const transcriptWords = await transcribeWithDeepgram(audio, key);

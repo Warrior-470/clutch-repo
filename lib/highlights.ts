@@ -678,35 +678,93 @@ function cuesForWindow(allCues: CueWithWeight[], start: number, end: number): Cu
 
 function targetCount(duration: number, windowLength: number): number {
   const requested = duration < 24 ? 1 : clampNumber(Math.round(duration / 150) + 3, 2, 6);
-  // Never ask for more moments than fit in the clip. A 24-30s live capture
-  // (the default window is 30s) would otherwise return near-duplicate moments.
+  // Never ask for more moments than fit in the clip.
   const fits = Math.max(1, Math.floor(duration / Math.max(1, windowLength)));
   return Math.min(requested, fits);
 }
 
-function targetLength(duration: number): number {
-  if (duration <= 30) return Math.max(8, duration * 0.72);
-  if (duration <= 100) return 15;
-  if (duration <= 900) return 16;
-  return 18;
+const AUTO_CLIP_LENGTHS = [30, 45, 60, 90, 120] as const;
+const AUTO_CLIP_MIN_SECONDS = AUTO_CLIP_LENGTHS[0];
+const AUTO_CLIP_MAX_SECONDS = AUTO_CLIP_LENGTHS[AUTO_CLIP_LENGTHS.length - 1];
+const AUTO_LENGTH_BONUS_MAX = 2;
+const AUTO_LENGTH_BONUS_SPAN =
+  (AUTO_CLIP_MAX_SECONDS - AUTO_CLIP_MIN_SECONDS) / AUTO_LENGTH_BONUS_MAX;
+
+function targetLengths(duration: number): number[] {
+  if (duration <= AUTO_CLIP_MIN_SECONDS) return [Math.max(8, duration * 0.72)];
+  const lengths = AUTO_CLIP_LENGTHS.filter((length) => length <= duration + 0.5);
+  if (lengths.length === 0) return [Math.min(duration, AUTO_CLIP_MIN_SECONDS)];
+  return lengths.map((length) => Math.min(duration, length));
+}
+
+function autoLengthBonus(seconds: number): number {
+  if (seconds <= AUTO_CLIP_MIN_SECONDS) return 0;
+  return Math.min(
+    AUTO_LENGTH_BONUS_MAX,
+    (seconds - AUTO_CLIP_MIN_SECONDS) / AUTO_LENGTH_BONUS_SPAN,
+  );
+}
+
+interface ScoredWindow {
+  start: number;
+  end: number;
+  seconds: number;
+  score: number;
+  rankValue: number;
+}
+
+function selectionValue(window: ScoredWindow): number {
+  return window.score + autoLengthBonus(window.seconds);
+}
+
+/**
+ * Picks the highest-rated distinct windows. A longer window gets a small boost,
+ * up to two rating points, so a 2-minute clip wins when its score stays close
+ * to the best short window.
+ */
+function selectDistinctWindows<T extends ScoredWindow>(candidates: T[], count: number): T[] {
+  const sorted = [...candidates].sort(
+    (a, b) =>
+      selectionValue(b) - selectionValue(a) ||
+      b.rankValue - a.rankValue ||
+      b.seconds - a.seconds ||
+      a.start - b.start,
+  );
+  const chosen: T[] = [];
+  // Keep moments distinct. If speech is sparse, return fewer moments instead
+  // of filling the list with near-duplicates.
+  for (const maxOverlap of [0.38, 0.55]) {
+    for (const candidate of sorted) {
+      if (chosen.length >= count) break;
+      if (chosen.some((item) => item.start === candidate.start && item.end === candidate.end)) continue;
+      const overlaps = chosen.some((item) => {
+        const overlap = Math.max(
+          0,
+          Math.min(item.end, candidate.end) - Math.max(item.start, candidate.start),
+        );
+        return overlap > Math.min(item.seconds, candidate.seconds) * maxOverlap;
+      });
+      if (!overlaps) chosen.push(candidate);
+    }
+    if (chosen.length >= count) break;
+  }
+  return chosen;
+}
+
+interface EnergyCandidate extends ScoredWindow {
+  value: number;
+  factors: Factors;
 }
 
 function energyFallback(duration: number, energy: number[], step: number): Moment[] {
   const safeStep = step > 0 ? step : 0.5;
-  const len = Math.min(duration, targetLength(duration));
-  const count = targetCount(duration, len);
-  const chosen: Array<{ time: number; value: number }> = [];
+  const lengths = targetLengths(duration);
+  const count = targetCount(duration, Math.min(...lengths));
   const low = energy.length ? Math.min(...energy) : 0.5;
   const high = energy.length ? Math.max(...energy) : 0.5;
-
-  if (high - low < 1e-6) {
-    // No usable loudness curve: spread clips evenly instead of inventing peaks.
-    for (let k = 0; k < count; k++) {
-      const start = count === 1 ? 0 : ((duration - len) * k) / (count - 1);
-      chosen.push({ time: start + len * 0.35, value: 0.35 });
-    }
-  } else {
-    const peaks: Array<{ index: number; value: number }> = [];
+  const flat = high - low < 1e-6;
+  const peaks: Array<{ index: number; value: number }> = [];
+  if (!flat) {
     for (let i = 1; i < energy.length - 1; i++) {
       if (energy[i] >= energy[i - 1] && energy[i] >= energy[i + 1]) peaks.push({ index: i, value: energy[i] });
     }
@@ -714,51 +772,93 @@ function energyFallback(duration: number, energy: number[], step: number): Momen
       for (let i = 0; i < energy.length; i++) peaks.push({ index: i, value: energy[i] });
     }
     peaks.sort((a, b) => b.value - a.value);
-    const minGap = Math.max(8, len * 0.85);
-    for (const p of peaks) {
-      const time = Math.min(duration, Math.max(0, p.index * safeStep + safeStep / 2));
-      if (chosen.every((c) => Math.abs(c.time - time) >= minGap)) {
-        chosen.push({ time, value: p.value });
-        if (chosen.length >= count) break;
-      }
-    }
-    if (chosen.length < count) {
-      for (let k = 0; k < count && chosen.length < count; k++) {
-        const time = ((k + 0.5) / count) * duration;
-        if (chosen.every((c) => Math.abs(c.time - time) >= minGap * 0.5)) chosen.push({ time, value: 0.5 });
-      }
-    }
   }
-  const usedTitles = new Set<string>();
-  const moments: Moment[] = chosen
-    .map(({ time, value }, idx) => {
-      let start = clampNumber(time - len * 0.35, 0, Math.max(0, duration - len));
-      start = Number(start.toFixed(1));
+
+  const candidates: EnergyCandidate[] = [];
+  for (const rawLen of lengths) {
+    const len = Math.min(duration, rawLen);
+    if (len < 1) continue;
+    const maxStart = Math.max(0, duration - len);
+    const starts = new Set<number>();
+    if (flat) {
+      // No usable loudness curve: spread windows evenly instead of inventing peaks.
+      const slots = Math.max(1, Math.min(count, Math.max(1, Math.floor(duration / len))));
+      for (let k = 0; k < slots; k++) {
+        const start = slots === 1 ? 0 : (maxStart * k) / (slots - 1);
+        starts.add(Number(start.toFixed(1)));
+      }
+    } else {
+      const minGap = Math.max(8, len * 0.85);
+      const peakTimes: Array<{ time: number; value: number }> = [];
+      for (const peak of peaks) {
+        const time = Math.min(duration, Math.max(0, peak.index * safeStep + safeStep / 2));
+        if (peakTimes.every((item) => Math.abs(item.time - time) >= minGap)) {
+          peakTimes.push({ time, value: peak.value });
+          if (peakTimes.length >= count) break;
+        }
+      }
+      if (peakTimes.length < count) {
+        for (let k = 0; k < count && peakTimes.length < count; k++) {
+          const time = ((k + 0.5) / count) * duration;
+          if (peakTimes.every((item) => Math.abs(item.time - time) >= minGap * 0.5)) {
+            peakTimes.push({ time, value: 0.5 });
+          }
+        }
+      }
+      for (const peak of peakTimes) {
+        const start = Number(clampNumber(peak.time - len * 0.35, 0, maxStart).toFixed(1));
+        starts.add(start);
+      }
+    }
+
+    for (const start of starts) {
       const end = Number(Math.min(duration, start + len).toFixed(1));
+      const seconds = Number((end - start).toFixed(1));
+      if (seconds < 1) continue;
       const e = energyWindow(energy, safeStep, start, end);
+      const value = e.peak;
       const hook = clampNumber(Math.round(55 + e.first * 38 + value * 6), 55, 97);
       const energyScore = clampNumber(Math.round(62 + (e.avg * 0.55 + e.peak * 0.45) * 36), 58, 99);
       const emotion = clampNumber(Math.round(56 + value * 34), 52, 93);
       const pacing = clampNumber(Math.round(62 + e.avg * 24), 55, 94);
-      const score = clampNumber(Math.round(hook * 0.32 + energyScore * 0.26 + emotion * 0.26 + pacing * 0.16), 60, 97);
-      const tags = value > 0.75 ? ['Energy spike', 'Loud moment'] : ['Peak moment', 'Energy spike'];
+      const score = clampNumber(
+        Math.round(hook * 0.32 + energyScore * 0.26 + emotion * 0.26 + pacing * 0.16),
+        60,
+        97,
+      );
+      candidates.push({
+        start,
+        end,
+        seconds,
+        score,
+        rankValue: score + e.peak * 3 + e.avg * 1.5,
+        value,
+        factors: { hook, energy: energyScore, emotion, pacing },
+      });
+    }
+  }
+
+  const usedTitles = new Set<string>();
+  return selectDistinctWindows(candidates, count)
+    .map((c, idx) => {
+      const tags = c.value > 0.75 ? ['Energy spike', 'Loud moment'] : ['Peak moment', 'Energy spike'];
       const title = chooseTitle({ complete: [], phrases: [] }, usedTitles, idx);
       return {
         id: `moment-${idx + 1}`,
-        start,
-        end,
+        start: c.start,
+        end: c.end,
         title,
         recommendedTitles: recommendedTitlesFor({ complete: [], phrases: [] }, title, tags, idx),
         recommendedHeaders: recommendedHeadersFor(tags),
         summary: summaryFor(tags),
         tags,
-        score,
-        factors: { hook, energy: energyScore, emotion, pacing },
+        score: c.score,
+        factors: c.factors,
         cues: [],
       } satisfies Moment;
     })
-    .sort((a, b) => b.score - a.score || b.factors.energy - a.factors.energy);
-  return moments;
+    .sort((a, b) => b.score - a.score || b.factors.energy - a.factors.energy)
+    .map((m, idx) => ({ ...m, id: `moment-${idx + 1}` }));
 }
 
 export interface FindMomentsInput {
@@ -785,42 +885,31 @@ export function findMoments(input: FindMomentsInput): Moment[] {
   }
 
   const allCues = buildCues(weighted, display);
-  const len = Math.min(duration, targetLength(duration));
-  const count = targetCount(duration, len);
+  const lengths = targetLengths(duration);
+  const count = targetCount(duration, Math.min(...lengths));
   const stepSize = duration > 1200 ? 3 : 2;
   const candidates: WindowStats[] = [];
-  const maxStart = Math.max(0, duration - len);
-  const startsSet = new Set<number>();
-  for (let t = 0; t <= maxStart; t += stepSize) startsSet.add(Number(t.toFixed(3)));
-  startsSet.add(Number(maxStart.toFixed(3)));
 
-  for (const t of startsSet) {
-    const end = Math.min(duration, t + len);
-    const stats = scoreWindow(t, end, weighted, energy, energyStep);
-    if (stats.wordCount < 5) continue;
-    candidates.push(stats);
+  for (const rawLen of lengths) {
+    const len = Math.min(duration, rawLen);
+    const maxStart = Math.max(0, duration - len);
+    const startsSet = new Set<number>();
+    for (let t = 0; t <= maxStart; t += stepSize) startsSet.add(Number(t.toFixed(3)));
+    startsSet.add(Number(maxStart.toFixed(3)));
+
+    for (const t of startsSet) {
+      const end = Math.min(duration, t + len);
+      const stats = scoreWindow(t, end, weighted, energy, energyStep);
+      if (stats.wordCount < 5) continue;
+      candidates.push(stats);
+    }
   }
 
   if (candidates.length === 0) {
     return energyFallback(duration, energy.length > 0 ? energy : new Array(8).fill(0.5), energyStep > 0 ? energyStep : 0.5);
   }
 
-  candidates.sort((a, b) => b.rankValue - a.rankValue);
-  const chosen: WindowStats[] = [];
-  // Keep moments distinct. If speech is sparse, return fewer moments instead
-  // of filling the list with near-duplicates.
-  for (const maxOverlap of [0.38, 0.55]) {
-    for (const c of candidates) {
-      if (chosen.length >= count) break;
-      if (chosen.some((p) => p.start === c.start && p.end === c.end)) continue;
-      const overlaps = chosen.some((p) => {
-        const overlap = Math.max(0, Math.min(p.end, c.end) - Math.max(p.start, c.start));
-        return overlap > Math.min(p.seconds, c.seconds) * maxOverlap;
-      });
-      if (!overlaps) chosen.push(c);
-    }
-    if (chosen.length >= count) break;
-  }
+  const chosen = selectDistinctWindows(candidates, count);
 
   const usedTitles = new Set<string>();
   const moments = chosen

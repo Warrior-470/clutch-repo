@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { normalizeHeader } from '@/lib/header';
 import type { ExportRequest } from '@/lib/types';
 import { renderClip } from '@/lib/client/api';
 import type { ExportUiState } from '@/lib/client/ui-state';
@@ -37,6 +38,7 @@ export function useClipExport(showToast: (message: string) => void) {
       workingRef.current = true;
 
       const hasCaptions = request.captions && request.cues.length > 0;
+      const hasHeader = Boolean(normalizeHeader(request.header));
       const duration = request.end - request.start;
       lastRequestRef.current = request;
 
@@ -44,7 +46,14 @@ export function useClipExport(showToast: (message: string) => void) {
         URL.revokeObjectURL(urlRef.current);
         urlRef.current = null;
       }
-      setExportState({ phase: 'working', title: request.title, hasCaptions, duration });
+      setExportState({
+        phase: 'working',
+        title: request.title,
+        aspectRatio: request.aspectRatio,
+        hasCaptions,
+        hasHeader,
+        duration,
+      });
 
       try {
         const { blob, fileName } = await renderClip(request);
@@ -62,17 +71,20 @@ export function useClipExport(showToast: (message: string) => void) {
         setExportState({
           phase: 'done',
           title: request.title,
+          aspectRatio: request.aspectRatio,
           fileName,
           url,
           size: blob.size,
           duration,
           hasCaptions,
+          hasHeader,
         });
         showToast(`Exported ${fileName}`);
       } catch (error) {
         setExportState({
           phase: 'error',
           title: request.title,
+          aspectRatio: request.aspectRatio,
           hasCaptions,
           error: exportErrorMessage(error),
         });

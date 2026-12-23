@@ -1,4 +1,5 @@
 import { isWorkersRuntime } from './runtime';
+import { getDeepgramApiKey } from './deepgram';
 
 const encoder = new TextEncoder();
 const PAYLOAD_VERSION = 'clutch-live-relay-v1';
@@ -24,7 +25,7 @@ function localRelaySecret(): string {
 function relaySecret(): string | null {
   const custom = process.env.CLUTCH_RELAY_SECRET?.trim();
   if (custom) return custom;
-  const fallback = process.env.DEEPGRAM_API_KEY?.trim();
+  const fallback = getDeepgramApiKey();
   if (fallback) return fallback;
   // The local Node relay still signs and checks its links when no shared secret is set.
   return isWorkersRuntime() ? null : localRelaySecret();

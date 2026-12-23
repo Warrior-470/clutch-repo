@@ -1,4 +1,5 @@
 import { isWorkersRuntime } from './runtime';
+import { parseVodVariants, type VodVariant } from '@/lib/vod';
 
 const TWITCH_GQL_URL = 'https://gql.twitch.tv/gql';
 const DEFAULT_TWITCH_CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
@@ -9,6 +10,7 @@ const CACHE_DEFAULT_MS = 2 * 60 * 1000;
 const CACHE_EXPIRY_MARGIN_MS = 2 * 60 * 1000 + 15_000;
 const MAX_CACHE_ENTRIES = 32;
 const FALLBACK_HINT = "Paste the stream's HLS link in the Stream URL tab instead.";
+const VOD_FALLBACK_HINT = 'Paste a direct video or HLS link instead.';
 
 /** Twitch's HLS edge expects a normal browser user agent. */
 export const TWITCH_USER_AGENT =
@@ -46,6 +48,19 @@ export interface TwitchPlayback {
   expiresAt?: number;
 }
 
+export interface TwitchVodPlayback {
+  id: string;
+  title: string;
+  ownerName?: string;
+  durationSeconds: number;
+  /** Signed HLS master playlist. It is tied to a short-lived Twitch token. */
+  url: string;
+  expiresAt?: number;
+  variants: VodVariant[];
+  /** Hosts used by variant playlists, for the signed relay scope. */
+  playlistHosts: string[];
+}
+
 export interface TwitchLookupHealth {
   ok: boolean;
   consecutiveFailures: number;
@@ -76,6 +91,23 @@ interface UserInfoResult {
 
 interface TokenResult {
   data?: { streamPlaybackAccessToken?: Partial<PlaybackToken> | null } | null;
+}
+
+interface VodTokenResult {
+  errors?: Array<{ message?: string }>;
+  data?: { videoPlaybackAccessToken?: Partial<PlaybackToken> | null } | null;
+}
+
+interface VideoInfoResult {
+  errors?: Array<{ message?: string }>;
+  data?: {
+    video?: {
+      id?: string;
+      title?: string;
+      lengthSeconds?: number;
+      owner?: { login?: string; displayName?: string } | null;
+    } | null;
+  } | null;
 }
 
 interface CachedPlayback {
@@ -351,6 +383,27 @@ async function fetchPlaybackToken(channel: string): Promise<PlaybackToken> {
   );
 }
 
+async function fetchVodPlaybackToken(vodId: string): Promise<PlaybackToken> {
+  const response = await twitchGql<VodTokenResult>(
+    {
+      query:
+        'query($vodID:ID!){videoPlaybackAccessToken(id:$vodID,params:{platform:"web",playerBackend:"mediaplayer",playerType:"site"}){value signature}}',
+      variables: { vodID: vodId },
+    },
+    'token',
+  );
+  const token = response.data?.videoPlaybackAccessToken;
+  if (token?.value && token.signature) {
+    return { value: token.value, signature: token.signature };
+  }
+  throw new TwitchError(
+    422,
+    `Twitch did not allow playback for this VOD. It may be subscriber-only or unavailable. ${VOD_FALLBACK_HINT}`,
+    true,
+    'token',
+  );
+}
+
 function tokenExpiresAt(token: PlaybackToken): number | undefined {
   try {
     const payload = JSON.parse(token.value) as { expires?: unknown };
@@ -544,4 +597,112 @@ export async function resolveTwitchPlayback(rawChannel: string): Promise<TwitchP
     });
   state.pending.set(channel, request);
   return request.then((result) => ({ ...result }));
+}
+
+/**
+ * Resolves a Twitch VOD link with the same public web-player queries a
+ * browser uses. The returned signed master playlist is tied to a short-lived
+ * token, and variants let callers choose a quality that fits their size cap.
+ */
+export async function resolveTwitchVod(rawVodId: string): Promise<TwitchVodPlayback> {
+  const vodId = rawVodId.trim();
+  if (!/^\d{1,20}$/.test(vodId)) {
+    throw new TwitchError(422, `Twitch VOD links use numbers only. ${VOD_FALLBACK_HINT}`, true, 'user');
+  }
+
+  const info = await twitchGql<VideoInfoResult>(
+    {
+      query:
+        'query($id:ID!){video(id:$id){id title lengthSeconds owner{login displayName}}}',
+      variables: { id: vodId },
+    },
+    'user',
+  );
+  if (info.errors && info.errors.length > 0 && !info.data?.video) {
+    throw new TwitchError(
+      502,
+      `Twitch's VOD lookup failed. ${VOD_FALLBACK_HINT}`,
+      false,
+      'user',
+    );
+  }
+  const video = info.data?.video;
+  if (!video) {
+    throw new TwitchError(
+      404,
+      'Twitch VOD not found. Check the link and try again.',
+      true,
+      'user',
+    );
+  }
+
+  const token = await fetchVodPlaybackToken(vodId);
+  const params = new URLSearchParams({
+    sig: token.signature,
+    token: token.value,
+    allow_source: 'true',
+    allow_audio_only: 'true',
+    playlist_include_framerate: 'true',
+    supported_codecs: 'avc1',
+    platform: 'web',
+    player_backend: 'mediaplayer',
+    player_type: 'site',
+    p: String(Math.floor(1_000_000 + Math.random() * 8_000_000)),
+  });
+  const url = `https://usher.ttvnw.net/vod/${vodId}.m3u8?${params.toString()}`;
+
+  let playlist = '';
+  let playlistOk = false;
+  try {
+    const response = await fetch(url, {
+      headers: {
+        'User-Agent': TWITCH_USER_AGENT,
+        Referer: 'https://player.twitch.tv/',
+        Origin: 'https://player.twitch.tv',
+      },
+      cache: 'no-store',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    playlist = await response.text();
+    playlistOk = response.ok && playlist.includes('#EXTM3U');
+  } catch {
+    throw new TwitchError(
+      504,
+      `Could not read the Twitch VOD playlist. Check the connection and try again. ${VOD_FALLBACK_HINT}`,
+      false,
+      'playlist',
+    );
+  }
+  if (!playlistOk) {
+    throw new TwitchError(
+      422,
+      `Twitch did not return a playable VOD for this link. It may be subscriber-only or unavailable. ${VOD_FALLBACK_HINT}`,
+      true,
+      'playlist',
+    );
+  }
+
+  const variants = parseVodVariants(playlist);
+  const playlistHosts: string[] = [];
+  for (const variant of variants) {
+    try {
+      const host = new URL(variant.url).hostname.toLowerCase().replace(/\.$/, '');
+      if (host && !playlistHosts.includes(host)) playlistHosts.push(host);
+    } catch {
+      // Relative playlist entries stay on the Twitch CDN host.
+    }
+  }
+  const title = (video.title || '').trim().slice(0, 64);
+  const durationSeconds = Number(video.lengthSeconds);
+  const ownerName = video.owner?.displayName?.trim() || video.owner?.login?.trim() || undefined;
+  return {
+    id: vodId,
+    title: title || (ownerName ? `${ownerName} VOD` : `Twitch VOD ${vodId}`),
+    ownerName,
+    durationSeconds: Number.isFinite(durationSeconds) && durationSeconds > 0 ? durationSeconds : 0,
+    url,
+    expiresAt: tokenExpiresAt(token),
+    variants,
+    playlistHosts,
+  };
 }
