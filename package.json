@@ -14,6 +14,7 @@
     "test:publish:browser": "node scripts/test-publish-browser.mjs",
     "demo": "node scripts/make-demo.mjs",
     "smoke:hosted": "node scripts/hosted-smoke.mjs",
+    "smoke:publish:preflight": "node scripts/publish-preflight.mjs",
     "smoke:hosted:setup": "node scripts/setup-hosted-browser.mjs"
   },
   "dependencies": {

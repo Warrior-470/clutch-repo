@@ -75,11 +75,21 @@ code sends.
 
 ### 1. Pre-flight
 
-1. Open the hosted app in a fresh browser profile. Sign in to the app if Basic
+1. Run the preflight script from the repo:
+
+   ```sh
+   CLUTCH_HOSTED_URL=https://<host> npm run smoke:publish:preflight
+   ```
+
+   If Basic Auth is enabled on the host, set `CLUTCH_ACCESS_USER` and
+   `CLUTCH_ACCESS_PASSWORD` too. The script calls `GET /api/publish/status`,
+   lists the configured providers, and warns about missing or incomplete
+   `PUBLISH_*` setting names in your shell. It never prints values. It exits
+   with an error when Publish is off or no provider is ready. Export the host
+   settings in your shell if you want the script to check the token key shape
+   and complete provider pairs.
+2. Open the hosted app in a fresh browser profile. Sign in to the app if Basic
    Auth is enabled.
-2. Call `GET /api/publish/status` in the same browser session. Check that
-   `enabled` is `true` and `providers` lists only the configured providers.
-   Example: `{"enabled":true,"providers":[{"id":"youtube","label":"YouTube"}]}`.
 3. Check that the Publish panel is visible only after a clip export. Confirm the
    title and controls load without console errors.
 4. Open the Worker logs and confirm no token, secret, or authorization code is
