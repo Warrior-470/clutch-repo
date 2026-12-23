@@ -19,6 +19,7 @@ import {
   backdropPatternTile,
   backdropTileRgba,
   planFrameExport,
+  resolveFrameSettings,
 } from '../lib/frames.ts';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -141,8 +142,31 @@ test('export plan gives every ratio its size and backdrop mode', () => {
       );
     }
     const crop = planFrameExport({ aspectRatio: ratio, layout: 'crop', backdrop: 'pattern' });
-    assert.equal(crop.backdropMode, 'none', `${ratio} crop`);
+    const cropAllowed = ratio === '9:16' || ratio === '16:9';
+    assert.equal(crop.layout, cropAllowed ? 'crop' : 'fit', `${ratio} crop layout`);
+    assert.equal(
+      crop.backdropMode,
+      cropAllowed ? 'none' : 'pattern',
+      `${ratio} crop backdrop`,
+    );
   }
+});
+
+test('4:5 and 1:1 always fit, and 16:9 defaults to fit with a crop choice', () => {
+  for (const aspectRatio of ['4:5', '1:1']) {
+    for (const layout of [undefined, 'crop', 'fit']) {
+      assert.equal(
+        resolveFrameSettings({ aspectRatio, layout }).layout,
+        'fit',
+        `${aspectRatio} ${layout ?? 'missing'} layout`,
+      );
+    }
+  }
+  assert.equal(resolveFrameSettings({ aspectRatio: '16:9' }).layout, 'fit');
+  assert.equal(resolveFrameSettings({ aspectRatio: '16:9', layout: 'fit' }).layout, 'fit');
+  assert.equal(resolveFrameSettings({ aspectRatio: '16:9', layout: 'crop' }).layout, 'crop');
+  assert.equal(resolveFrameSettings({ aspectRatio: '9:16' }).layout, 'crop');
+  assert.equal(resolveFrameSettings({ aspectRatio: '9:16', layout: 'fit' }).layout, 'fit');
 });
 
 test('Color backdrop is solid and ignores the pattern selection', () => {

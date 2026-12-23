@@ -41,7 +41,13 @@ import {
 } from '@/lib/types';
 import { UPLOAD_ACCEPT } from '@/lib/upload';
 import { HEADER_MAX_CHARS, normalizeHeader } from '@/lib/header';
-import { ASPECT_RATIOS, DEFAULT_FRAME_SETTINGS, type FrameSettings } from '@/lib/frames';
+import {
+  ASPECT_RATIOS,
+  DEFAULT_FRAME_SETTINGS,
+  defaultFrameLayout,
+  resolveFrameSettings,
+  type FrameSettings,
+} from '@/lib/frames';
 import type { VodRange } from '@/lib/vod';
 
 const FIRST_MOMENT = demoMoments[0];
@@ -477,7 +483,13 @@ export default function Studio() {
       );
       if (!changed) return;
       markClipEdited();
-      setFrame((current) => ({ ...current, ...patch }));
+      setFrame((current) => {
+        const next = { ...current, ...patch };
+        if (patch.aspectRatio !== undefined && patch.aspectRatio !== current.aspectRatio) {
+          next.layout = defaultFrameLayout(patch.aspectRatio);
+        }
+        return resolveFrameSettings(next);
+      });
     },
     [frame, markClipEdited],
   );

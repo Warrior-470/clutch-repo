@@ -143,15 +143,37 @@ function normalizeBackdropPattern(value: unknown): BackdropPatternId {
     : DEFAULT_BACKDROP_PATTERN;
 }
 
+/** Only 9:16 and 16:9 allow the Crop layout. Other ratios always fit. */
+export function supportsCropLayout(aspectRatio: AspectRatioId): boolean {
+  return aspectRatio === '9:16' || aspectRatio === '16:9';
+}
+
+/** Layout used when a ratio is selected or an older saved edit has no layout. */
+export function defaultFrameLayout(aspectRatio: AspectRatioId): FrameLayout {
+  return aspectRatio === '9:16' ? 'crop' : 'fit';
+}
+
 /**
  * Resolves frame settings from saved edits, export requests, and form state.
  * Older saved edits used layout "blur" for Fit with a blurred backdrop.
+ * 4:5 and 1:1 always fit. 16:9 defaults to fit but keeps an explicit crop.
  */
 export function resolveFrameSettings(input: FrameSettingsInput): FrameSettings {
+  const aspectRatio = normalizeAspectRatio(input.aspectRatio);
   const legacyBlur = input.layout === 'blur';
+  let layout: FrameLayout;
+  if (!supportsCropLayout(aspectRatio)) {
+    layout = 'fit';
+  } else if (legacyBlur || input.layout === 'fit') {
+    layout = 'fit';
+  } else if (input.layout === 'crop') {
+    layout = 'crop';
+  } else {
+    layout = defaultFrameLayout(aspectRatio);
+  }
   return {
-    aspectRatio: normalizeAspectRatio(input.aspectRatio),
-    layout: legacyBlur || input.layout === 'fit' ? 'fit' : 'crop',
+    aspectRatio,
+    layout,
     backdrop:
       legacyBlur && input.backdrop === undefined
         ? DEFAULT_BACKDROP_STYLE

@@ -20,6 +20,7 @@ import {
   BACKDROP_PATTERNS,
   BACKDROP_STYLE_IDS,
   backdropBackgroundCss,
+  supportsCropLayout,
   type FrameSettings,
 } from '@/lib/frames';
 import { HEADER_MAX_CHARS, normalizeHeader } from '@/lib/header';
@@ -91,6 +92,7 @@ export default function ClipSettings({
 }: ClipSettingsProps) {
   const { aspectRatio, layout, backdrop: backdropStyle, backdropColor, backdropPattern } = frame;
   const ratioMeta = ASPECT_RATIOS[aspectRatio];
+  const cropAllowed = supportsCropLayout(aspectRatio);
   const clipLength = Math.max(0.1, clipEnd - clipStart);
   const trimDirty = Math.abs(clipStart - moment.start) > 0.05 || Math.abs(clipEnd - moment.end) > 0.05;
   const startPct = Math.min(100, Math.max(0, (clipStart / duration) * 100));
@@ -250,24 +252,30 @@ export default function ClipSettings({
               {layout === 'crop' ? `Fill the ${aspectRatio} frame` : 'Fit video, styled background'}
             </span>
           </div>
-          <div className="segmented" role="group" aria-label="Frame layout">
-            <button
-              type="button"
-              className={`segment${layout === 'crop' ? ' is-active' : ''}`}
-              aria-pressed={layout === 'crop'}
-              onClick={() => onFrameChange({ layout: 'crop' })}
-            >
-              <Crop size={14} aria-hidden="true" /> Crop
-            </button>
-            <button
-              type="button"
-              className={`segment${layout === 'fit' ? ' is-active' : ''}`}
-              aria-pressed={layout === 'fit'}
-              onClick={() => onFrameChange({ layout: 'fit' })}
-            >
-              <Layers size={14} aria-hidden="true" /> Fit
-            </button>
-          </div>
+          {cropAllowed ? (
+            <div className="segmented" role="group" aria-label="Frame layout">
+              <button
+                type="button"
+                className={`segment${layout === 'crop' ? ' is-active' : ''}`}
+                aria-pressed={layout === 'crop'}
+                onClick={() => onFrameChange({ layout: 'crop' })}
+              >
+                <Crop size={14} aria-hidden="true" /> Crop
+              </button>
+              <button
+                type="button"
+                className={`segment${layout === 'fit' ? ' is-active' : ''}`}
+                aria-pressed={layout === 'fit'}
+                onClick={() => onFrameChange({ layout: 'fit' })}
+              >
+                <Layers size={14} aria-hidden="true" /> Fit
+              </button>
+            </div>
+          ) : (
+            <p className="clip-why">
+              This ratio always fits the whole video. Pick a background below.
+            </p>
+          )}
           {layout === 'crop' && (
             <label className="slider-row focus-row">
               <span>Focus</span>
