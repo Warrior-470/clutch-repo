@@ -594,7 +594,11 @@ test('clip upload accepts a fragmented MP4 and stores its measured duration', as
 });
 
 test('clip upload reads fragmented MP4 duration from trex and trun defaults', async () => {
-  for (const durationSource of ['trex', 'trun']) {
+  for (const options of [
+    { durationSource: 'trex' },
+    { durationSource: 'trun' },
+    { durationSource: 'trun', staleInitDuration: true },
+  ]) {
     const db = createFakeDb();
     const files = createFakeFiles();
     await seedConnectedAccount(db);
@@ -603,7 +607,7 @@ test('clip upload reads fragmented MP4 duration from trex and trun defaults', as
       duration: 12.5,
       width: 1080,
       height: 1920,
-      durationSource,
+      ...options,
     });
 
     const response = await uploadClip(makeUploadRequest({ body, duration: '12.5' }));

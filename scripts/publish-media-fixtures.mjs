@@ -124,12 +124,14 @@ function makeMoov({
   height,
   fragmented = false,
   trexDefaultDuration = 0,
+  initDuration = 0,
 }) {
-  const durationUnits = fragmented ? 0 : Math.round(duration * timescale);
+  const durationUnits = Math.round(duration * timescale);
+  const trackDurationUnits = fragmented ? initDuration : durationUnits;
   const trak = box(
     'trak',
-    makeTkhd(durationUnits, width, height),
-    box('mdia', makeMdhd(durationUnits, timescale), makeHdlr()),
+    makeTkhd(trackDurationUnits, width, height),
+    box('mdia', makeMdhd(trackDurationUnits, timescale), makeHdlr()),
   );
   const mvex = fragmented
     ? box(
@@ -141,7 +143,7 @@ function makeMoov({
     : null;
   return box(
     'moov',
-    makeMvhd(durationUnits, timescale),
+    makeMvhd(fragmented ? 0 : durationUnits, timescale),
     trak,
     ...(mvex ? [mvex] : []),
   );
@@ -180,6 +182,7 @@ export function makeFragmentedMp4Fixture({
   height = 1920,
   timescale = 1000,
   durationSource = 'tfhd',
+  staleInitDuration = false,
 } = {}) {
   const sampleDuration = 100;
   const sampleCount = Math.round((duration * timescale) / sampleDuration);
@@ -207,6 +210,7 @@ export function makeFragmentedMp4Fixture({
       height,
       fragmented: true,
       trexDefaultDuration: durationSource === 'trex' ? sampleDuration : 0,
+      initDuration: staleInitDuration ? Math.round(0.6 * timescale) : 0,
     }),
     moof,
     box('mdat', new Uint8Array(16)),

@@ -193,6 +193,7 @@ interface Mp4Moov {
   tracks: Mp4Track[];
   fragmentDuration: number;
   trexDefaults: Map<number, number>;
+  fragmented: boolean;
 }
 
 interface Mp4FragmentTrack {
@@ -337,7 +338,14 @@ function parseMp4Moov(bytes: Uint8Array): Mp4Moov | null {
     }
   }
 
-  return { movieTimescale, movieDuration, tracks, fragmentDuration, trexDefaults };
+  return {
+    movieTimescale,
+    movieDuration,
+    tracks,
+    fragmentDuration,
+    trexDefaults,
+    fragmented: mvex !== undefined,
+  };
 }
 
 function parseMp4Moof(
@@ -478,11 +486,13 @@ function finishMp4Info(
   if (!videoTrack) return null;
 
   let duration = 0;
-  if (moov.movieDuration > 0) {
+  if (fragmentDuration !== null && fragmentDuration > 0) {
+    duration = fragmentDuration;
+  } else if (moov.movieDuration > 0) {
     duration = moov.movieDuration / moov.movieTimescale;
   } else if (moov.fragmentDuration > 0) {
     duration = moov.fragmentDuration / moov.movieTimescale;
-  } else {
+  } else if (!moov.fragmented) {
     for (const track of moov.tracks) {
       if (track.tkhdDuration > 0) {
         duration = Math.max(duration, track.tkhdDuration / moov.movieTimescale);
@@ -492,7 +502,6 @@ function finishMp4Info(
       }
     }
   }
-  if (!(duration > 0) && fragmentDuration !== null) duration = fragmentDuration;
   if (!(duration > 0) || !Number.isFinite(duration)) return null;
 
   return {
@@ -552,10 +561,12 @@ async function parseMp4Clip(cursor: ByteStreamCursor): Promise<PublishClipMediaI
       const parsed = parseMp4Moov(payload);
       if (!parsed) return null;
       moov = parsed;
-      const early = finishMp4Info(parsed, null);
-      if (early) {
-        await cursor.cancel();
-        return early;
+      if (!parsed.fragmented) {
+        const early = finishMp4Info(parsed, null);
+        if (early) {
+          await cursor.cancel();
+          return early;
+        }
       }
       continue;
     }
