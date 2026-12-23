@@ -80,10 +80,12 @@ const { claimPublishPost, deletePublishAccount, upsertPublishAccount } = await i
   '../lib/server/publish/store.ts'
 );
 const { PUBLISH_MAX_CLIP_BYTES } = await import('../lib/publish.ts');
-const { PUBLISH_CLIP_SIGNATURE_BYTES } = await import(
-  '../lib/server/publish/validation.ts'
-);
 const { createFakeDb, createFakeFiles } = await import('./publish-test-fakes.mjs');
+const {
+  makeFragmentedMp4Fixture,
+  makeMp4Fixture,
+  makeWebmFixture,
+} = await import('./publish-media-fixtures.mjs');
 
 const tokenKey = randomBytes(32).toString('base64');
 const originalFetch = globalThis.fetch;
@@ -400,11 +402,8 @@ test('accounts endpoint never returns token ciphertext', async () => {
 });
 
 function makeClipBytes(size, fill = 0) {
-  const bytes = new Uint8Array(size).fill(fill);
-  if (size >= PUBLISH_CLIP_SIGNATURE_BYTES) {
-    bytes.set([0x66, 0x74, 0x79, 0x70], 4);
-  }
-  return bytes;
+  void fill;
+  return makeMp4Fixture({ size });
 }
 
 function makeUploadRequest({
@@ -413,18 +412,20 @@ function makeUploadRequest({
   headers = {},
   duration = '12.5',
   aspectRatio = '9:16',
+  mimeType = 'video/mp4',
+  fileName,
 } = {}) {
   const params = new URLSearchParams({
     accountId,
     title: 'My clip',
-    fileName: 'clip.mp4',
+    fileName: fileName ?? (mimeType === 'video/webm' ? 'clip.webm' : 'clip.mp4'),
   });
   if (duration !== null) params.set('duration', duration);
   if (aspectRatio !== null) params.set('aspectRatio', aspectRatio);
   const init = {
     method: 'POST',
     headers: {
-      'content-type': 'video/mp4',
+      'content-type': mimeType,
       'sec-fetch-site': 'same-origin',
       ...headers,
     },
@@ -521,6 +522,152 @@ test('clip upload requires a valid duration and clip shape', async () => {
     assert.match((await response.json()).error, pattern);
   }
   assert.equal(files.putCalls, 0);
+  assert.equal(db.all('SELECT * FROM publish_clips').length, 0);
+});
+
+test('clip upload rejects a clip whose real duration does not match the declared duration', async () => {
+  const db = createFakeDb();
+  const files = createFakeFiles();
+  await seedConnectedAccount(db);
+  setHostedEnv(db, files);
+  const body = makeMp4Fixture({ duration: 12.5, width: 1080, height: 1920 });
+
+  const response = await uploadClip(makeUploadRequest({ body, duration: '30' }));
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /duration does not match/i);
+  assert.equal(files.putCalls, 1);
+  assert.equal(files.objects.size, 0);
+  assert.equal(db.all('SELECT * FROM publish_clips').length, 0);
+});
+
+test('clip upload rejects a clip whose real shape does not match the declared shape', async () => {
+  const db = createFakeDb();
+  const files = createFakeFiles();
+  await seedConnectedAccount(db);
+  setHostedEnv(db, files);
+  const body = makeMp4Fixture({ duration: 12.5, width: 1920, height: 1080 });
+
+  const response = await uploadClip(
+    makeUploadRequest({ body, duration: '12.5', aspectRatio: '9:16' }),
+  );
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /shape does not match/i);
+  assert.equal(files.putCalls, 1);
+  assert.equal(files.objects.size, 0);
+  assert.equal(db.all('SELECT * FROM publish_clips').length, 0);
+});
+
+test('clip upload rejects a WebM clip whose real metadata does not match', async () => {
+  const db = createFakeDb();
+  const files = createFakeFiles();
+  await seedConnectedAccount(db);
+  setHostedEnv(db, files);
+  const body = makeWebmFixture({ duration: 12.5, width: 1080, height: 1920 });
+
+  const durationResponse = await uploadClip(
+    makeUploadRequest({ body, duration: '25', mimeType: 'video/webm' }),
+  );
+  assert.equal(durationResponse.status, 400);
+  assert.match((await durationResponse.json()).error, /duration does not match/i);
+
+  const shapeResponse = await uploadClip(
+    makeUploadRequest({ body, duration: '12.5', aspectRatio: '1:1', mimeType: 'video/webm' }),
+  );
+  assert.equal(shapeResponse.status, 400);
+  assert.match((await shapeResponse.json()).error, /shape does not match/i);
+  assert.equal(files.objects.size, 0);
+  assert.equal(db.all('SELECT * FROM publish_clips').length, 0);
+});
+
+test('clip upload accepts a fragmented MP4 and stores its measured duration', async () => {
+  const db = createFakeDb();
+  const files = createFakeFiles();
+  await seedConnectedAccount(db);
+  setHostedEnv(db, files);
+  const body = makeFragmentedMp4Fixture({ duration: 12.5, width: 1080, height: 1920 });
+
+  const response = await uploadClip(makeUploadRequest({ body, duration: '12.7' }));
+  assert.equal(response.status, 201);
+  const clip = (await response.json()).clip;
+  assert.equal(clip.durationSeconds, 12.5);
+  assert.equal(clip.aspectRatio, '9:16');
+});
+
+test('clip upload reads fragmented MP4 duration from trex and trun defaults', async () => {
+  for (const durationSource of ['trex', 'trun']) {
+    const db = createFakeDb();
+    const files = createFakeFiles();
+    await seedConnectedAccount(db);
+    setHostedEnv(db, files);
+    const body = makeFragmentedMp4Fixture({
+      duration: 12.5,
+      width: 1080,
+      height: 1920,
+      durationSource,
+    });
+
+    const response = await uploadClip(makeUploadRequest({ body, duration: '12.5' }));
+    assert.equal(response.status, 201);
+    const clip = (await response.json()).clip;
+    assert.equal(clip.durationSeconds, 12.5);
+    assert.equal(clip.aspectRatio, '9:16');
+  }
+});
+
+test('clip upload stores measured WebM metadata instead of the client values', async () => {
+  const db = createFakeDb();
+  const files = createFakeFiles();
+  await seedConnectedAccount(db);
+  setHostedEnv(db, files);
+  const body = makeWebmFixture({ duration: 12.5, width: 1080, height: 1350 });
+
+  const response = await uploadClip(
+    makeUploadRequest({ body, duration: '12.8', aspectRatio: '4:5', mimeType: 'video/webm' }),
+  );
+  assert.equal(response.status, 201);
+  const clip = (await response.json()).clip;
+  assert.equal(clip.mimeType, 'video/webm');
+  assert.equal(clip.durationSeconds, 12.5);
+  assert.equal(clip.aspectRatio, '4:5');
+  assert.equal(files.objects.size, 1);
+  const stored = files.objects.get(`publish/clips/${PUBLISH_WORKSPACE_ID}/${clip.id}.webm`);
+  assert.equal(stored.contentType, 'video/webm');
+});
+
+test('clip upload measures a WebM duration from frames when Info has no duration', async () => {
+  const db = createFakeDb();
+  const files = createFakeFiles();
+  await seedConnectedAccount(db);
+  setHostedEnv(db, files);
+  const body = makeWebmFixture({
+    duration: 12.5,
+    width: 1080,
+    height: 1920,
+    includeDuration: false,
+  });
+
+  const response = await uploadClip(
+    makeUploadRequest({ body, duration: '12.5', mimeType: 'video/webm' }),
+  );
+  assert.equal(response.status, 201);
+  const clip = (await response.json()).clip;
+  assert.equal(clip.durationSeconds, 12.5);
+  assert.equal(clip.aspectRatio, '9:16');
+});
+
+test('clip upload rejects a video file whose metadata cannot be read', async () => {
+  const db = createFakeDb();
+  const files = createFakeFiles();
+  await seedConnectedAccount(db);
+  setHostedEnv(db, files);
+  const body = new Uint8Array(256);
+  body.set([0x66, 0x74, 0x79, 0x70], 4);
+
+  const response = await uploadClip(makeUploadRequest({ body }));
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /could not read the clip duration and shape/i);
+  assert.equal(files.putCalls, 1);
+  assert.equal(files.objects.size, 0);
   assert.equal(db.all('SELECT * FROM publish_clips').length, 0);
 });
 
@@ -820,7 +967,7 @@ test('posting an uploaded clip sends it to YouTube and stores the post', async (
   assert.equal(google.uploads[0].contentType, 'video/mp4');
   assert.equal(google.uploads[0].contentLength, '1024');
   assert.equal(google.uploads[0].bytes.byteLength, 1024);
-  assert.equal(google.uploads[0].bytes[0], 7);
+  assert.deepEqual(google.uploads[0].bytes, makeClipBytes(1024, 7));
 
   const posts = db.all('SELECT * FROM publish_posts');
   assert.equal(posts.length, 1);
@@ -910,7 +1057,7 @@ test('a YouTube 401 refreshes the token once and retries the upload once', async
   assert.equal(google.uploads[0].bytes.byteLength, 512);
   assert.equal(google.uploads[1].authorization, 'Bearer ya29.refreshed');
   assert.equal(google.uploads[1].bytes.byteLength, 512);
-  assert.equal(google.uploads[1].bytes[0], 4);
+  assert.deepEqual(google.uploads[1].bytes, makeClipBytes(512, 4));
 
   const account = db.get(
     'SELECT * FROM publish_accounts WHERE provider_account_id = ?',

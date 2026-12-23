@@ -7,6 +7,10 @@ import {
   publishUnavailableResponse,
   publishWriteAllowed,
 } from '@/lib/server/publish/config';
+import {
+  PUBLISH_CLIP_DURATION_MATCH_TOLERANCE_SECONDS,
+  readPublishClipMediaInfo,
+} from '@/lib/server/publish/media';
 import { getPublishAccountForUpload, insertPublishClip } from '@/lib/server/publish/store';
 import {
   PUBLISH_CLIP_SIGNATURE_BYTES,
@@ -172,6 +176,59 @@ export async function POST(req: NextRequest) {
     return publishJsonError('The upload stopped before it finished. Try again.', 400);
   }
 
+  let stored;
+  try {
+    stored = await files.get(r2Key);
+  } catch (error) {
+    await files.delete(r2Key).catch(() => {});
+    console.error(
+      '[publish] could not read uploaded clip',
+      error instanceof Error ? error.name : 'unknown',
+    );
+    return publishJsonError('The clip could not be checked. Try again.', 502);
+  }
+  if (!stored?.body) {
+    await files.delete(r2Key).catch(() => {});
+    return publishJsonError('The clip could not be checked. Try again.', 502);
+  }
+
+  const mediaInfo = await readPublishClipMediaInfo(stored.body, mimeInfo.mimeType);
+  if (!mediaInfo) {
+    await files.delete(r2Key).catch(() => {});
+    return publishJsonError(
+      'Clutch could not read the clip duration and shape. Export the clip again and try again.',
+      400,
+    );
+  }
+  const measuredDurationSeconds = parsePublishClipDuration(
+    String(Number(mediaInfo.durationSeconds.toFixed(3))),
+  );
+  if (measuredDurationSeconds === null) {
+    await files.delete(r2Key).catch(() => {});
+    return publishJsonError(
+      'The clip duration is missing or out of range. Export a clip between 5 and 120 seconds and try again.',
+      400,
+    );
+  }
+  const measuredAspectRatio = mediaInfo.aspectRatio;
+  if (measuredAspectRatio === null || measuredAspectRatio !== aspectRatio) {
+    await files.delete(r2Key).catch(() => {});
+    return publishJsonError(
+      'The clip shape does not match the video file. Export the clip again and try again.',
+      400,
+    );
+  }
+  if (
+    Math.abs(measuredDurationSeconds - durationSeconds) >
+    PUBLISH_CLIP_DURATION_MATCH_TOLERANCE_SECONDS
+  ) {
+    await files.delete(r2Key).catch(() => {});
+    return publishJsonError(
+      'The clip duration does not match the video file. Export the clip again and try again.',
+      400,
+    );
+  }
+
   try {
     const clip = await insertPublishClip(db, {
       id: clipId,
@@ -183,8 +240,8 @@ export async function POST(req: NextRequest) {
       fileName,
       mimeType: mimeInfo.mimeType,
       sizeBytes: bytes,
-      durationSeconds,
-      aspectRatio,
+      durationSeconds: measuredDurationSeconds,
+      aspectRatio: measuredAspectRatio,
       r2Key,
       createdAt,
     });
