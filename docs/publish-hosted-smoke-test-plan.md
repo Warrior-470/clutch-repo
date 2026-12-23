@@ -34,6 +34,38 @@ Prepare these files before the run:
 Use a fresh browser profile or private window. Sign in to the provider with the
 test account when the consent popup opens.
 
+## Clutch preview site checklist
+
+The Clutch preview site is `https://clutch-9s2bbi-preview.freebuff.site`. It
+already has `DB` and `FILES`. Do not put secrets in chat, tickets, logs, or this
+document.
+
+1. **Add the token key.** In Freebuff, open **Sites**, select **Clutch**, switch
+to the **Preview** environment, and add `PUBLISH_TOKEN_KEY` in **Secrets**.
+Use a valid 32-byte base64 key. Generate one with
+`openssl rand -base64 32`. Keep it stable during the run.
+2. **Check the switch.** Leave `PUBLISH_ENABLED` unset, or set it to `1`. Do
+not set it to `0`, `false`, `off`, or `no`. Set
+`PUBLISH_REDIRECT_BASE=https://clutch-9s2bbi-preview.freebuff.site` only if the
+callback origin differs from the preview origin.
+3. **Add one provider.** In the same **Secrets** list, add both host settings
+for at least one provider. Add the exact callback URL to that provider's app
+too.
+4. **Prepare a test account.** Add the account to test users, a sandbox, or an
+app tester role when the provider console requires it.
+5. **Rerun preflight.** Run
+`npm run smoke:publish:preflight -- https://clutch-9s2bbi-preview.freebuff.site`.
+Check that it reports `Publish enabled: yes` and lists the provider.
+
+### Preview callback URLs and provider needs
+
+| Provider | Callback URL | Host settings | Provider app needs |
+| --- | --- | --- | --- |
+| YouTube | `https://clutch-9s2bbi-preview.freebuff.site/api/publish/oauth/youtube/callback` | `PUBLISH_YOUTUBE_CLIENT_ID`, `PUBLISH_YOUTUBE_CLIENT_SECRET` | Google Cloud project with the YouTube Data API enabled. OAuth web client with the exact callback URL. Scopes: `youtube.upload`, `youtube.readonly`. A test Google account with channel upload access; add it as a test user if the consent screen is in testing mode. |
+| TikTok | `https://clutch-9s2bbi-preview.freebuff.site/api/publish/oauth/tiktok/callback` | `PUBLISH_TIKTOK_CLIENT_KEY`, `PUBLISH_TIKTOK_CLIENT_SECRET` | TikTok developer app with Login Kit and Content Posting API. Exact callback URL. Scopes: `user.info.basic`, `video.publish`. Test account added as a test user or in the sandbox if needed. Unaudited apps may limit posts to private. |
+| Instagram | `https://clutch-9s2bbi-preview.freebuff.site/api/publish/oauth/instagram/callback` | `PUBLISH_INSTAGRAM_CLIENT_ID`, `PUBLISH_INSTAGRAM_CLIENT_SECRET` | Meta app with Facebook Login and Instagram publishing access. Exact callback URL. Scopes: `instagram_basic`, `instagram_content_publish`, `pages_show_list`, `pages_read_engagement`. A Facebook Page linked to an Instagram professional account; add the account as an app tester if needed. |
+| X | `https://clutch-9s2bbi-preview.freebuff.site/api/publish/oauth/x/callback` | `PUBLISH_X_CLIENT_ID`, `PUBLISH_X_CLIENT_SECRET` | X developer app with OAuth 2.0 user authentication and write access. Exact callback URL. Scopes: `tweet.read`, `tweet.write`, `users.read`, `offline.access`, `media.write`. Confirm the API plan allows media upload and post creation. Use a dedicated test account. |
+
 ## Host setup
 
 Deploy the commit under test to the hosted Workers app with real `DB` (D1) and
