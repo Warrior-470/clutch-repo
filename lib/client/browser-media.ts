@@ -22,6 +22,13 @@ import {
   planFrameExport,
   type BackdropMode,
 } from '@/lib/frames';
+import {
+  RECORDER_AUDIO_BITS_PER_SECOND,
+  RECORDER_FPS,
+  RECORDER_MIME_CANDIDATES,
+  RECORDER_TIMESLICE_MS,
+  RECORDER_VIDEO_BITS_PER_SECOND,
+} from '@/lib/recorder';
 import type { MuxModule } from 'mux.js';
 import {
   MAX_CLIP_SECONDS,
@@ -1107,8 +1114,6 @@ export async function analyzeHostedClip(
 /* Browser MP4 export for the hosted preview                           */
 /* ------------------------------------------------------------------ */
 
-const FPS = 30;
-
 interface CaptionPreset {
   font: string;
   size: number;
@@ -1427,15 +1432,8 @@ function drawFrame(
 }
 
 function pickRecorderMime(): { mime: string; ext: 'mp4' | 'webm' } {
-  const candidates: Array<{ mime: string; ext: 'mp4' | 'webm' }> = [
-    { mime: 'video/mp4;codecs=avc1,opus', ext: 'mp4' },
-    { mime: 'video/mp4', ext: 'mp4' },
-    { mime: 'video/webm;codecs=vp9,opus', ext: 'webm' },
-    { mime: 'video/webm;codecs=vp8,opus', ext: 'webm' },
-    { mime: 'video/webm', ext: 'webm' },
-  ];
   const MR = typeof MediaRecorder !== 'undefined' ? MediaRecorder : null;
-  for (const candidate of candidates) {
+  for (const candidate of RECORDER_MIME_CANDIDATES) {
     if (MR && typeof MR.isTypeSupported === 'function' && MR.isTypeSupported(candidate.mime)) {
       return candidate;
     }
@@ -1612,7 +1610,7 @@ export async function renderClipInBrowser(
     const AudioCtor =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    const canvasStream = canvas.captureStream(FPS);
+    const canvasStream = canvas.captureStream(RECORDER_FPS);
     if (AudioCtor) {
       audioContext = new AudioCtor();
       await audioContext.resume().catch(() => {});
@@ -1626,8 +1624,8 @@ export async function renderClipInBrowser(
 
     const { mime, ext } = pickRecorderMime();
     const options: MediaRecorderOptions = {
-      videoBitsPerSecond: 6_000_000,
-      audioBitsPerSecond: 128_000,
+      videoBitsPerSecond: RECORDER_VIDEO_BITS_PER_SECOND,
+      audioBitsPerSecond: RECORDER_AUDIO_BITS_PER_SECOND,
     };
     if (mime) options.mimeType = mime;
     recorder = new MediaRecorder(stream, options);
@@ -1683,7 +1681,7 @@ export async function renderClipInBrowser(
       requestAnimationFrame(tick);
     });
 
-    recorder.start(250);
+    recorder.start(RECORDER_TIMESLICE_MS);
     try {
       await video.play();
     } catch {
