@@ -55,6 +55,8 @@ jobs:
         run: npm test
       - name: Build the app
         run: npm run build
+      - name: Test the saved VOD player
+        run: npm run test:saved-vod:browser
       - name: Test the Publish target picker
         run: npm run test:publish:browser
       - name: Test recorded Publish clips
