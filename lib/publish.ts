@@ -94,6 +94,14 @@ export interface PublishPrivacyOptionsResponse {
   tiktokLimits: PublishTikTokLimits | null;
 }
 
+export const PUBLISH_TIKTOK_MISSING_LIMIT_MESSAGE =
+  'TikTok did not return the account video limit. Try again.';
+
+/** Whole seconds allowed by TikTok, rounded down so the limit is never overstated. */
+export function tiktokLimitSeconds(maxVideoPostDurationSec: number): number {
+  return Math.max(1, Math.floor(maxVideoPostDurationSec));
+}
+
 export const PUBLISH_CAPTION_MAX_LENGTH: Record<PublishProviderId, number> = {
   youtube: 100,
   tiktok: 2200,

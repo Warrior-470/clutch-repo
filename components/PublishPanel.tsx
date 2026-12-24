@@ -6,9 +6,11 @@ import { formatBytes } from '@/lib/captions';
 import {
   PUBLISH_CAPTION_MAX_LENGTH,
   PUBLISH_DESCRIPTION_MAX_LENGTH,
+  PUBLISH_TIKTOK_MISSING_LIMIT_MESSAGE,
   checkPublishClipFit,
   getDefaultPublishPostDetails,
   getPublishPrivacyOptions,
+  tiktokLimitSeconds,
   type PublishAccount,
   type PublishClip,
   type PublishPost,
@@ -77,7 +79,7 @@ function tiktokPrivacyMessage(
 }
 
 function formatTikTokLimit(seconds: number): string {
-  const total = Math.max(1, Math.round(seconds));
+  const total = tiktokLimitSeconds(seconds);
   if (total < 60) return `${total} second${total === 1 ? '' : 's'}`;
   const minutes = Math.floor(total / 60);
   const rest = total % 60;
@@ -174,6 +176,7 @@ export function PublishPanel({
   const [selectedTargets, setSelectedTargets] = useState<string[]>([]);
   const [targetDetails, setTargetDetails] = useState<Record<string, PublishPostDetails>>({});
   const [tiktokPrivacy, setTiktokPrivacy] = useState<Record<string, TikTokPrivacyState>>({});
+  const tiktokPrivacyRef = useRef<Record<string, TikTokPrivacyState>>({});
   const [tiktokPrivacyReload, setTiktokPrivacyReload] = useState(0);
   const [recovery, setRecovery] = useState<PublishRecovery | null>(null);
   const [recovering, setRecovering] = useState(false);
@@ -226,19 +229,26 @@ export function PublishPanel({
     .join(',');
 
   useEffect(() => {
+    tiktokPrivacyRef.current = tiktokPrivacy;
+  }, [tiktokPrivacy]);
+
+  useEffect(() => {
     if (!selectedTikTokTargetKey) return;
+    const pendingIds = selectedTikTokTargetKey
+      .split(',')
+      .filter((accountId) => tiktokPrivacyRef.current[accountId]?.status !== 'ready');
+    if (pendingIds.length === 0) return;
     const controller = new AbortController();
     let active = true;
-    const accountIds = selectedTikTokTargetKey.split(',');
     setTiktokPrivacy((previous) => {
       const next = { ...previous };
-      for (const accountId of accountIds) {
+      for (const accountId of pendingIds) {
         next[accountId] = { status: 'loading', options: [], limits: null, message: null };
       }
       return next;
     });
     const loadOptions = async () => {
-      for (const accountId of accountIds) {
+      for (const accountId of pendingIds) {
         try {
           const result = await fetchPublishPrivacyOptions(accountId, controller.signal);
           if (!active) return;
@@ -251,7 +261,7 @@ export function PublishPanel({
                 status: 'error',
                 options: [],
                 limits: null,
-                message: 'TikTok did not return the account video limit. Try again.',
+                message: PUBLISH_TIKTOK_MISSING_LIMIT_MESSAGE,
               },
             }));
             continue;

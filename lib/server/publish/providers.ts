@@ -1,8 +1,10 @@
 import {
+  PUBLISH_TIKTOK_MISSING_LIMIT_MESSAGE,
   cleanPublishCaption,
   cleanPublishDescription,
   getPublishPrivacyOptions,
   getPublishProviderLabel,
+  tiktokLimitSeconds,
   type PublishPostPrivacy,
   type PublishPrivacyOption,
   type PublishProviderId,
@@ -1316,7 +1318,7 @@ export async function uploadTikTokVideo({
   }
   const maxDuration = creatorInfo.maxVideoPostDurationSec;
   if (maxDuration === null) {
-    throw new PublishUploadError('TikTok did not return the account video limit. Try again.', 502);
+    throw new PublishUploadError(PUBLISH_TIKTOK_MISSING_LIMIT_MESSAGE, 502);
   }
   if (
     typeof durationSeconds === 'number' &&
@@ -1324,7 +1326,7 @@ export async function uploadTikTokVideo({
     durationSeconds > maxDuration
   ) {
     throw new PublishUploadError(
-      `This clip is longer than TikTok allows for this account. Export a clip of ${Math.floor(maxDuration)} seconds or less and try again.`,
+      `This clip is longer than TikTok allows for this account. Export a clip of ${tiktokLimitSeconds(maxDuration)} seconds or less and try again.`,
       400,
     );
   }

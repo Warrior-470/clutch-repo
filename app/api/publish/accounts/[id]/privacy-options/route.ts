@@ -1,5 +1,9 @@
 import { NextRequest } from 'next/server';
-import { getPublishPrivacyOptions, type PublishPrivacyOptionsResponse } from '@/lib/publish';
+import {
+  PUBLISH_TIKTOK_MISSING_LIMIT_MESSAGE,
+  getPublishPrivacyOptions,
+  type PublishPrivacyOptionsResponse,
+} from '@/lib/publish';
 import {
   PUBLISH_WORKSPACE_ID,
   getPublishRuntime,
@@ -54,7 +58,7 @@ export async function GET(
     });
     const creatorInfo = await fetchTikTokCreatorInfo(token.accessToken);
     if (creatorInfo.maxVideoPostDurationSec === null) {
-      throw new PublishUploadError('TikTok did not return the account video limit. Try again.', 502);
+      throw new PublishUploadError(PUBLISH_TIKTOK_MISSING_LIMIT_MESSAGE, 502);
     }
     const payload: PublishPrivacyOptionsResponse = {
       privacyOptions: mapTikTokPrivacyOptions(creatorInfo.privacyLevelOptions),

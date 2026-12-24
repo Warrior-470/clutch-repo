@@ -87,7 +87,11 @@ const { YOUTUBE_OAUTH_SCOPES, PublishUploadError } = await import(
 const { claimPublishPost, deletePublishAccount, upsertPublishAccount } = await import(
   '../lib/server/publish/store.ts'
 );
-const { PUBLISH_MAX_CLIP_BYTES } = await import('../lib/publish.ts');
+const {
+  PUBLISH_MAX_CLIP_BYTES,
+  PUBLISH_TIKTOK_MISSING_LIMIT_MESSAGE,
+  getPublishPrivacyOptions,
+} = await import('../lib/publish.ts');
 const { createFakeDb, createFakeFiles } = await import('./publish-test-fakes.mjs');
 const {
   makeFragmentedMp4Fixture,
@@ -343,6 +347,22 @@ async function seedConnectedAccount(
   });
 }
 
+const tiktokAccountId = '666e4567-e89b-42d3-a456-426614174000';
+
+async function seedTikTokAccount(db, overrides = {}) {
+  return seedConnectedAccount(db, {
+    id: tiktokAccountId,
+    provider: 'tiktok',
+    providerAccountId: 'tt_open_1',
+    displayName: 'TT User',
+    handle: '@creator',
+    accessToken: 'tt-access',
+    refreshToken: 'tt-refresh',
+    scopes: ['user.info.basic', 'user.info.profile', 'video.publish'],
+    ...overrides,
+  });
+}
+
 test('Publish stays off when host Basic Auth is not configured', async () => {
   const db = createFakeDb();
   await seedConnectedAccount(db);
@@ -441,6 +461,126 @@ test('account privacy options endpoint rejects invalid and missing accounts', as
   assert.equal(invalid.status, 400);
   const missing = await runPrivacyOptions('123e4567-e89b-42d3-a456-426614174999');
   assert.equal(missing.status, 404);
+});
+
+test('account privacy options endpoint returns static choices for non-TikTok accounts', async () => {
+  const db = createFakeDb();
+  await seedConnectedAccount(db);
+  setHostedEnv(db);
+  globalThis.fetch = async (input) => {
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  };
+
+  const response = await runPrivacyOptions(seedAccountId);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('cache-control') ?? '', /no-store/i);
+  assert.deepEqual(await response.json(), {
+    privacyOptions: getPublishPrivacyOptions('youtube'),
+    tiktokLimits: null,
+  });
+});
+
+test('account privacy options endpoint returns 502 when TikTok omits the video limit', async () => {
+  const db = createFakeDb();
+  await seedTikTokAccount(db);
+  setHostedEnv(db);
+  globalThis.fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === 'https://open.tiktokapis.com/v2/post/publish/creator_info/query/') {
+      return Response.json({
+        data: { privacy_level_options: ['SELF_ONLY'] },
+        error: { code: 'ok', message: '' },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  const response = await runPrivacyOptions(tiktokAccountId);
+  assert.equal(response.status, 502);
+  assert.deepEqual(await response.json(), { error: PUBLISH_TIKTOK_MISSING_LIMIT_MESSAGE });
+});
+
+test('account privacy options endpoint maps TikTok creator-info errors to HTTP statuses', async () => {
+  const cases = [
+    {
+      name: 'rejected request',
+      creatorResponse: () =>
+        Response.json({
+          data: null,
+          error: { code: 'spam_risk_too_many_posts', message: '' },
+        }),
+      status: 400,
+      message: /did not allow this account to post/i,
+    },
+    {
+      name: 'rejected access token',
+      creatorResponse: () => new Response(null, { status: 401 }),
+      status: 409,
+      message: /did not accept the connection/i,
+    },
+    {
+      name: 'creator info failure',
+      creatorResponse: () => new Response(null, { status: 500 }),
+      status: 502,
+      message: /did not return the account settings/i,
+    },
+  ];
+  for (const testCase of cases) {
+    const db = createFakeDb();
+    await seedTikTokAccount(db);
+    setHostedEnv(db);
+    globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://open.tiktokapis.com/v2/post/publish/creator_info/query/') {
+        return testCase.creatorResponse();
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const response = await runPrivacyOptions(tiktokAccountId);
+    assert.equal(response.status, testCase.status, testCase.name);
+    assert.match((await response.json()).error, testCase.message, testCase.name);
+  }
+});
+
+test('account privacy options endpoint maps token failures to HTTP statuses', async () => {
+  const cases = [
+    {
+      name: 'expired connection',
+      seed: { expiresAt: Date.now() - 60_000, refreshToken: null },
+      status: 409,
+      message: /connection expired/i,
+    },
+    {
+      name: 'provider not configured',
+      seed: { expiresAt: Date.now() - 60_000 },
+      env: (env) => {
+        delete env.PUBLISH_TIKTOK_CLIENT_KEY;
+        delete env.PUBLISH_TIKTOK_CLIENT_SECRET;
+      },
+      status: 503,
+      message: /not set up on this host/i,
+    },
+    {
+      name: 'refresh failure',
+      seed: { expiresAt: Date.now() - 60_000 },
+      status: 502,
+      message: /Could not reach TikTok to refresh/i,
+    },
+  ];
+  for (const testCase of cases) {
+    const db = createFakeDb();
+    await seedTikTokAccount(db, testCase.seed);
+    setHostedEnv(db);
+    testCase.env?.(globalThis.__publishTestEnv);
+    globalThis.fetch = async (input) => {
+      throw new Error(`Offline fetch: ${String(input)}`);
+    };
+
+    const response = await runPrivacyOptions(tiktokAccountId);
+    assert.equal(response.status, testCase.status, testCase.name);
+    assert.match((await response.json()).error, testCase.message, testCase.name);
+  }
 });
 
 function makeClipBytes(size, fill = 0) {
