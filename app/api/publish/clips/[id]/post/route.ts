@@ -94,7 +94,7 @@ export async function POST(
       return publishJsonError(error.message, status);
     }
     if (error instanceof PublishUploadError) {
-      return publishJsonError(error.message, 502);
+      return publishJsonError(error.message, error.status === 400 ? 400 : 502);
     }
     console.error(
       '[publish] clip post failed',

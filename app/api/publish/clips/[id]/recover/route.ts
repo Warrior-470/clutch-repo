@@ -99,7 +99,8 @@ export async function POST(
               error.code === 'video_not_owned' ||
               error.code === 'recovery_not_found' ||
               error.code === 'recovery_ambiguous' ||
-              error.code === 'release_not_allowed'
+              error.code === 'release_not_allowed' ||
+              error.code === 'claim_active'
             ? 409
             : 400;
       return publishJsonError(error.message, status);

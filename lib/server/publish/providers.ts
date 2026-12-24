@@ -13,6 +13,7 @@ export interface PublishProviderValues {
   PUBLISH_TIKTOK_CLIENT_SECRET?: string;
   PUBLISH_INSTAGRAM_CLIENT_ID?: string;
   PUBLISH_INSTAGRAM_CLIENT_SECRET?: string;
+  PUBLISH_INSTAGRAM_CONFIG_ID?: string;
   PUBLISH_X_CLIENT_ID?: string;
   PUBLISH_X_CLIENT_SECRET?: string;
 }
@@ -22,6 +23,7 @@ export interface ConfiguredPublishProvider {
   label: string;
   clientId: string;
   clientSecret: string;
+  configId?: string;
 }
 
 export type PublishOAuthErrorCode = 'oauth_failed' | 'reauth_required';
@@ -52,12 +54,18 @@ export function getConfiguredPublishProviders(
   };
   add('youtube', 'YouTube', values.PUBLISH_YOUTUBE_CLIENT_ID, values.PUBLISH_YOUTUBE_CLIENT_SECRET);
   add('tiktok', 'TikTok', values.PUBLISH_TIKTOK_CLIENT_KEY, values.PUBLISH_TIKTOK_CLIENT_SECRET);
-  add(
-    'instagram',
-    'Instagram',
-    values.PUBLISH_INSTAGRAM_CLIENT_ID,
-    values.PUBLISH_INSTAGRAM_CLIENT_SECRET,
-  );
+  const instagramClientId = values.PUBLISH_INSTAGRAM_CLIENT_ID?.trim() ?? '';
+  const instagramClientSecret = values.PUBLISH_INSTAGRAM_CLIENT_SECRET?.trim() ?? '';
+  const instagramConfigId = values.PUBLISH_INSTAGRAM_CONFIG_ID?.trim() ?? '';
+  if (instagramClientId && instagramClientSecret && instagramConfigId) {
+    providers.push({
+      id: 'instagram',
+      label: 'Instagram',
+      clientId: instagramClientId,
+      clientSecret: instagramClientSecret,
+      configId: instagramConfigId,
+    });
+  }
   add('x', 'X', values.PUBLISH_X_CLIENT_ID, values.PUBLISH_X_CLIENT_SECRET);
   return providers;
 }
@@ -87,6 +95,7 @@ export interface YouTubeAuthorizeInput {
   redirectUri: string;
   state: string;
   codeChallenge: string;
+  configId?: string | null;
 }
 
 /** Builds the Google OAuth consent URL. The PKCE verifier stays in the signed state cookie. */
@@ -682,12 +691,14 @@ export async function uploadYouTubeVideo({
   return { videoId };
 }
 
-export const TIKTOK_OAUTH_SCOPES = ['user.info.basic', 'video.publish'] as const;
+export const TIKTOK_OAUTH_SCOPES = [
+  'user.info.basic',
+  'user.info.profile',
+  'video.publish',
+] as const;
 export const INSTAGRAM_OAUTH_SCOPES = [
   'instagram_basic',
   'instagram_content_publish',
-  'pages_show_list',
-  'pages_read_engagement',
 ] as const;
 export const X_OAUTH_SCOPES = [
   'tweet.read',
@@ -701,6 +712,8 @@ const TIKTOK_AUTH_URL = 'https://www.tiktok.com/v2/auth/authorize/';
 const TIKTOK_TOKEN_URL = 'https://open.tiktokapis.com/v2/oauth/token/';
 const TIKTOK_USER_INFO_URL =
   'https://open.tiktokapis.com/v2/user/info/?fields=open_id,avatar_url,display_name,username';
+const TIKTOK_CREATOR_INFO_URL =
+  'https://open.tiktokapis.com/v2/post/publish/creator_info/query/';
 const TIKTOK_VIDEO_INIT_URL = 'https://open.tiktokapis.com/v2/post/publish/video/init/';
 const TIKTOK_VIDEO_STATUS_URL = 'https://open.tiktokapis.com/v2/post/publish/status/fetch/';
 const INSTAGRAM_AUTH_URL = 'https://www.facebook.com/v27.0/dialog/oauth';
@@ -743,12 +756,18 @@ export function buildPublishAuthorizeUrl(
     return url.toString();
   }
   if (providerId === 'instagram') {
+    const configId = input.configId?.trim() ?? '';
+    if (!configId) {
+      throw new Error('Instagram login is not configured correctly on this host.');
+    }
     const url = new URL(INSTAGRAM_AUTH_URL);
     url.searchParams.set('client_id', input.clientId);
+    url.searchParams.set('config_id', configId);
     url.searchParams.set('redirect_uri', input.redirectUri);
     url.searchParams.set('response_type', 'code');
-    url.searchParams.set('scope', INSTAGRAM_OAUTH_SCOPES.join(','));
     url.searchParams.set('state', input.state);
+    url.searchParams.set('display', 'popup');
+    url.searchParams.set('prompt', 'login');
     return url.toString();
   }
   const url = new URL(X_AUTH_URL);
@@ -961,33 +980,21 @@ async function exchangeInstagram(
   tokenUrl.searchParams.set('redirect_uri', input.redirectUri);
   tokenUrl.searchParams.set('client_secret', input.clientSecret);
   tokenUrl.searchParams.set('code', input.code);
-  const shortData = await fetchProviderJson(
+  const tokenData = await fetchProviderJson(
     tokenUrl.toString(),
     { method: 'GET', headers: { Accept: 'application/json' } },
     fetcher,
     'Could not reach Instagram. Check the connection and try again.',
     'Instagram did not finish the connection. Try again.',
   );
-  const shortToken = typeof shortData.access_token === 'string' ? shortData.access_token.trim() : '';
-  if (!shortToken) throw new PublishOAuthError('Instagram did not return an access token. Try again.');
-
-  const longUrl = new URL(`${INSTAGRAM_GRAPH_BASE}/oauth/access_token`);
-  longUrl.searchParams.set('grant_type', 'fb_exchange_token');
-  longUrl.searchParams.set('client_id', input.clientId);
-  longUrl.searchParams.set('client_secret', input.clientSecret);
-  longUrl.searchParams.set('fb_exchange_token', shortToken);
-  const longData = await fetchProviderJson(
-    longUrl.toString(),
-    { method: 'GET', headers: { Accept: 'application/json' } },
-    fetcher,
-    'Could not reach Instagram. Check the connection and try again.',
-    'Instagram did not finish the connection. Try again.',
-  );
-  const longToken = typeof longData.access_token === 'string' ? longData.access_token.trim() : '';
-  if (!longToken) throw new PublishOAuthError('Instagram did not return an access token. Try again.');
+  const accessToken = typeof tokenData.access_token === 'string' ? tokenData.access_token.trim() : '';
+  if (!accessToken) throw new PublishOAuthError('Instagram did not return an access token. Try again.');
+  const expiresIn = Number(tokenData.expires_in);
+  const expiresAt =
+    Number.isFinite(expiresIn) && expiresIn > 0 ? Date.now() + Math.round(expiresIn * 1000) : null;
 
   const permissionsUrl = new URL(`${INSTAGRAM_GRAPH_BASE}/me/permissions`);
-  permissionsUrl.searchParams.set('access_token', longToken);
+  permissionsUrl.searchParams.set('access_token', accessToken);
   const permissionsData = await fetchProviderJson(
     permissionsUrl.toString(),
     { method: 'GET', headers: { Accept: 'application/json' } },
@@ -1009,48 +1016,40 @@ async function exchangeInstagram(
     throw new PublishOAuthError(getPublishScopeMessage('instagram'));
   }
 
-  const accountsUrl = new URL(`${INSTAGRAM_GRAPH_BASE}/me/accounts`);
-  accountsUrl.searchParams.set(
-    'fields',
-    'id,name,access_token,instagram_business_account{id,username,name,profile_picture_url}',
-  );
-  accountsUrl.searchParams.set('access_token', longToken);
+  const accountsUrl = new URL(`${INSTAGRAM_GRAPH_BASE}/me/assigned_instagram_accounts`);
+  accountsUrl.searchParams.set('fields', 'id,username');
+  accountsUrl.searchParams.set('access_token', accessToken);
   const accountsData = await fetchProviderJson(
     accountsUrl.toString(),
     { method: 'GET', headers: { Accept: 'application/json' } },
     fetcher,
     'Could not reach Instagram. Check the connection and try again.',
-    'Instagram did not return your pages. Try again.',
+    'Instagram did not return your Instagram accounts. Try again.',
     'Instagram did not accept the connection. Try connecting again.',
   );
-  const pages = Array.isArray(accountsData.data) ? accountsData.data : [];
-  for (const raw of pages) {
+  const accounts = Array.isArray(accountsData.data) ? accountsData.data : [];
+  for (const raw of accounts) {
     if (!raw || typeof raw !== 'object') continue;
-    const page = raw as Record<string, unknown>;
-    const pageToken = typeof page.access_token === 'string' ? page.access_token.trim() : '';
-    const ig =
-      page.instagram_business_account && typeof page.instagram_business_account === 'object'
-        ? (page.instagram_business_account as Record<string, unknown>)
-        : null;
-    const igId = ig && typeof ig.id === 'string' ? ig.id.trim() : '';
-    if (!pageToken || !ig || !igId) continue;
-    const username = cleanLabel(ig.username, 80);
+    const account = raw as Record<string, unknown>;
+    const igId = typeof account.id === 'string' ? account.id.trim() : '';
+    if (!igId) continue;
+    const username = cleanLabel(account.username, 80);
     return {
       tokens: {
-        accessToken: pageToken,
+        accessToken,
         refreshToken: null,
-        expiresAt: null,
+        expiresAt,
         scopes: grantedScopes.slice(0, 20),
       },
       identity: {
         providerAccountId: igId.slice(0, 128),
-        displayName: cleanLabel(ig.name, 80) || username || 'Instagram account',
+        displayName: username || 'Instagram account',
         handle: username ? `@${username}` : null,
-        avatarUrl: pickHttpsUrl(ig.profile_picture_url),
+        avatarUrl: null,
       },
     };
   }
-  throw new PublishOAuthError('No Instagram professional account is linked to a Facebook Page.');
+  throw new PublishOAuthError('No Instagram professional account is shared with this app.');
 }
 
 export function getPublishScopeMessage(providerId: PublishProviderId): string {
@@ -1185,9 +1184,19 @@ class ByteStreamReader {
   }
 }
 
-async function wait(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms));
-}
+export type PublishPollSleep = (ms: number) => Promise<void>;
+
+const defaultPublishPollSleep: PublishPollSleep = (ms) =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+export const TIKTOK_PROCESSING_POLL_ATTEMPTS = 30;
+export const TIKTOK_PROCESSING_POLL_INTERVAL_MS = 2_000;
+export const INSTAGRAM_PROCESSING_POLL_ATTEMPTS = 24;
+export const INSTAGRAM_PROCESSING_POLL_INTERVAL_MS = 5_000;
+export const X_PROCESSING_POLL_ATTEMPTS = 24;
+export const X_PROCESSING_POLL_DEFAULT_INTERVAL_MS = 5_000;
+export const X_PROCESSING_POLL_MAX_INTERVAL_MS = 20_000;
+export const X_PROCESSING_POLL_MAX_WINDOW_MS = 120_000;
 
 export interface PublishUploadResult {
   videoId: string;
@@ -1200,9 +1209,11 @@ export interface UploadTikTokVideoInput {
   privacy?: PublishPostPrivacy | null;
   mimeType: string;
   sizeBytes: number;
+  durationSeconds?: number | null;
   body: ReadableStream;
   username?: string | null;
   fetcher?: typeof fetch;
+  sleep?: PublishPollSleep;
 }
 
 export async function uploadTikTokVideo({
@@ -1211,15 +1222,79 @@ export async function uploadTikTokVideo({
   privacy = 'private',
   mimeType,
   sizeBytes,
+  durationSeconds,
   body,
   username,
   fetcher = fetch,
+  sleep = defaultPublishPollSleep,
 }: UploadTikTokVideoInput): Promise<PublishUploadResult> {
-  const privacyLevel =
-    privacy === 'public' ? 'PUBLIC_TO_EVERYONE' : 'SELF_ONLY';
+  let creatorResponse: Response;
+  try {
+    creatorResponse = await fetcher(TIKTOK_CREATOR_INFO_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+    });
+  } catch {
+    throw new PublishUploadError('Could not reach TikTok to check the account. Try again.', 502);
+  }
+  if (creatorResponse.status === 401) {
+    throw new PublishUploadError('TikTok did not accept the connection. Connect the account again.', 401);
+  }
+  if (!creatorResponse.ok) {
+    throw new PublishUploadError('TikTok did not return the account settings. Try again.', 502);
+  }
+  const creatorData = (await creatorResponse.json().catch(() => null)) as Record<string, unknown> | null;
+  const creatorError = creatorData?.error;
+  if (
+    creatorError &&
+    typeof creatorError === 'object' &&
+    typeof (creatorError as Record<string, unknown>).code === 'string' &&
+    (creatorError as Record<string, unknown>).code !== 'ok'
+  ) {
+    throw new PublishUploadError('TikTok did not allow this account to post. Try again.', 400);
+  }
+  const creatorPayload = creatorData?.data && typeof creatorData.data === 'object'
+    ? (creatorData.data as Record<string, unknown>)
+    : null;
+  if (!creatorPayload) {
+    throw new PublishUploadError('TikTok did not return the account settings. Try again.', 502);
+  }
+  const privacyOptions = Array.isArray(creatorPayload.privacy_level_options)
+    ? creatorPayload.privacy_level_options.filter((value): value is string => typeof value === 'string')
+    : [];
+  const privacyLevel = privacy === 'public' ? 'PUBLIC_TO_EVERYONE' : 'SELF_ONLY';
+  if (!privacyOptions.includes(privacyLevel)) {
+    throw new PublishUploadError(
+      `TikTok does not allow ${privacy === 'public' ? 'public' : 'private'} posts for this account. Choose another privacy setting.`,
+      400,
+    );
+  }
+  const maxDuration = Number(creatorPayload.max_video_post_duration_sec);
+  if (!Number.isFinite(maxDuration) || maxDuration <= 0) {
+    throw new PublishUploadError('TikTok did not return the account video limit. Try again.', 502);
+  }
+  if (
+    typeof durationSeconds === 'number' &&
+    Number.isFinite(durationSeconds) &&
+    durationSeconds > maxDuration
+  ) {
+    throw new PublishUploadError(
+      `This clip is longer than TikTok allows for this account. Export a clip of ${Math.floor(maxDuration)} seconds or less and try again.`,
+      400,
+    );
+  }
+  const disableComment = creatorPayload.comment_disabled === true;
+  const disableDuet = creatorPayload.duet_disabled === true;
+  const disableStitch = creatorPayload.stitch_disabled === true;
+  const singleChunk = sizeBytes <= 64 * 1024 * 1024;
   const chunkSize =
-    sizeBytes <= 64 * 1024 * 1024 ? Math.max(1, sizeBytes) : 10 * 1024 * 1024;
-  const totalChunkCount = Math.max(1, Math.ceil(sizeBytes / chunkSize));
+    singleChunk ? Math.max(1, sizeBytes) : 10 * 1024 * 1024;
+  const totalChunkCount = singleChunk
+    ? 1
+    : Math.max(1, Math.floor(sizeBytes / chunkSize));
   let initResponse: Response;
   try {
     initResponse = await fetcher(TIKTOK_VIDEO_INIT_URL, {
@@ -1232,9 +1307,9 @@ export async function uploadTikTokVideo({
         post_info: {
           title: cleanPublishCaption(title, 2200),
           privacy_level: privacyLevel,
-          disable_comment: false,
-          disable_duet: false,
-          disable_stitch: false,
+          disable_comment: disableComment,
+          disable_duet: disableDuet,
+          disable_stitch: disableStitch,
         },
         source_info: {
           source: 'FILE_UPLOAD',
@@ -1277,7 +1352,8 @@ export async function uploadTikTokVideo({
   const stream = new ByteStreamReader(body);
   let offset = 0;
   for (let chunkIndex = 0; chunkIndex < totalChunkCount; chunkIndex += 1) {
-    const chunk = await stream.readChunk(chunkSize);
+    const lastChunk = chunkIndex === totalChunkCount - 1;
+    const chunk = await stream.readChunk(lastChunk ? sizeBytes - offset : chunkSize);
     if (!chunk) {
       throw new PublishUploadError('The uploaded clip ended early. Upload it again.', 502);
     }
@@ -1312,10 +1388,13 @@ export async function uploadTikTokVideo({
     }
     offset += chunk.byteLength;
   }
+  if (offset !== sizeBytes) {
+    throw new PublishUploadError('The uploaded clip ended early. Upload it again.', 502);
+  }
 
   let status = '';
   let postId = '';
-  for (let attemptIndex = 0; attemptIndex < 8; attemptIndex += 1) {
+  for (let attemptIndex = 0; attemptIndex < TIKTOK_PROCESSING_POLL_ATTEMPTS; attemptIndex += 1) {
     let statusResponse: Response;
     try {
       statusResponse = await fetcher(TIKTOK_VIDEO_STATUS_URL, {
@@ -1360,7 +1439,9 @@ export async function uploadTikTokVideo({
     if (status === 'FAILED') {
       throw new PublishUploadError('TikTok could not publish the clip. Try again.', 502);
     }
-    if (attemptIndex < 7) await wait(500);
+    if (attemptIndex < TIKTOK_PROCESSING_POLL_ATTEMPTS - 1) {
+      await sleep(TIKTOK_PROCESSING_POLL_INTERVAL_MS);
+    }
   }
   if (status !== 'PUBLISH_COMPLETE') {
     throw new PublishUploadError(
@@ -1386,6 +1467,7 @@ export interface UploadInstagramReelInput {
   sizeBytes: number;
   body: ReadableStream;
   fetcher?: typeof fetch;
+  sleep?: PublishPollSleep;
 }
 
 export async function uploadInstagramReel({
@@ -1396,6 +1478,7 @@ export async function uploadInstagramReel({
   sizeBytes,
   body,
   fetcher = fetch,
+  sleep = defaultPublishPollSleep,
 }: UploadInstagramReelInput): Promise<PublishUploadResult> {
   const base = `${INSTAGRAM_GRAPH_BASE}/${encodeURIComponent(igUserId)}`;
   let containerResponse: Response;
@@ -1465,7 +1548,7 @@ export async function uploadInstagramReel({
   }
 
   let ready = false;
-  for (let attemptIndex = 0; attemptIndex < 10; attemptIndex += 1) {
+  for (let attemptIndex = 0; attemptIndex < INSTAGRAM_PROCESSING_POLL_ATTEMPTS; attemptIndex += 1) {
     let statusResponse: Response;
     try {
       statusResponse = await fetcher(
@@ -1504,7 +1587,9 @@ export async function uploadInstagramReel({
     if (statusCode === 'ERROR' || statusCode === 'EXPIRED') {
       throw new PublishUploadError('Instagram could not process the clip. Try again.', 502);
     }
-    if (attemptIndex < 9) await wait(500);
+    if (attemptIndex < INSTAGRAM_PROCESSING_POLL_ATTEMPTS - 1) {
+      await sleep(INSTAGRAM_PROCESSING_POLL_INTERVAL_MS);
+    }
   }
   if (!ready) {
     throw new PublishUploadError(
@@ -1587,6 +1672,7 @@ export interface UploadXVideoInput {
   sizeBytes: number;
   body: ReadableStream;
   fetcher?: typeof fetch;
+  sleep?: PublishPollSleep;
 }
 
 export async function uploadXVideo({
@@ -1596,6 +1682,7 @@ export async function uploadXVideo({
   sizeBytes,
   body,
   fetcher = fetch,
+  sleep = defaultPublishPollSleep,
 }: UploadXVideoInput): Promise<PublishUploadResult> {
   let initResponse: Response;
   try {
@@ -1688,15 +1775,32 @@ export async function uploadXVideo({
     : null;
   if (processing) {
     let ready = false;
-    for (let attemptIndex = 0; attemptIndex < 10; attemptIndex += 1) {
-      if (processing.state === 'succeeded') {
+    let state = typeof processing.state === 'string' ? processing.state : '';
+    const readCheckAfterMs = (info: Record<string, unknown>, fallbackMs: number): number => {
+      const checkAfter = Number(info.check_after_secs);
+      if (!Number.isFinite(checkAfter) || checkAfter <= 0) return fallbackMs;
+      return Math.min(
+        Math.max(Math.round(checkAfter * 1000), 1_000),
+        X_PROCESSING_POLL_MAX_INTERVAL_MS,
+      );
+    };
+    let waitMs = readCheckAfterMs(
+      processing,
+      X_PROCESSING_POLL_DEFAULT_INTERVAL_MS,
+    );
+    const pollDeadline = Date.now() + X_PROCESSING_POLL_MAX_WINDOW_MS;
+    for (let attemptIndex = 0; attemptIndex < X_PROCESSING_POLL_ATTEMPTS; attemptIndex += 1) {
+      if (state === 'succeeded') {
         ready = true;
         break;
       }
-      if (processing.state === 'failed') {
+      if (state === 'failed') {
         throw new PublishUploadError('X could not process the clip. Try again.', 502);
       }
-      if (attemptIndex < 9) await wait(500);
+      if (attemptIndex === X_PROCESSING_POLL_ATTEMPTS - 1) break;
+      const remainingMs = pollDeadline - Date.now();
+      if (remainingMs <= 0) break;
+      await sleep(Math.min(waitMs, remainingMs));
       let statusResponse: Response;
       try {
         statusResponse = await fetcher(
@@ -1725,14 +1829,15 @@ export async function uploadXVideo({
         ? (statusPayload.processing_info as Record<string, unknown>)
         : null;
       if (nextInfo) {
-        processing.state = nextInfo.state;
-        if (nextInfo.state === 'failed') {
-          throw new PublishUploadError('X could not process the clip. Try again.', 502);
-        }
-        if (nextInfo.state === 'succeeded') {
-          ready = true;
-          break;
-        }
+        state = typeof nextInfo.state === 'string' ? nextInfo.state : state;
+        waitMs = readCheckAfterMs(nextInfo, waitMs);
+      }
+      if (state === 'failed') {
+        throw new PublishUploadError('X could not process the clip. Try again.', 502);
+      }
+      if (state === 'succeeded') {
+        ready = true;
+        break;
       }
     }
     if (!ready) {

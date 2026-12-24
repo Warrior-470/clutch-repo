@@ -39,6 +39,7 @@ const PROVIDER_SETTINGS = [
     label: 'Instagram',
     idVar: 'PUBLISH_INSTAGRAM_CLIENT_ID',
     secretVar: 'PUBLISH_INSTAGRAM_CLIENT_SECRET',
+    extraVar: 'PUBLISH_INSTAGRAM_CONFIG_ID',
   },
   {
     id: 'x',
@@ -195,25 +196,30 @@ function checkLocalHostSettings(hostStatus) {
     }
   }
 
-  let completePairs = 0;
+  let completeProviders = 0;
   for (const provider of PROVIDER_SETTINGS) {
     const idValue = process.env[provider.idVar]?.trim();
     const secretValue = process.env[provider.secretVar]?.trim();
-    if (idValue && secretValue) {
-      completePairs += 1;
+    const extraValue = provider.extraVar ? process.env[provider.extraVar]?.trim() : undefined;
+    if (idValue && secretValue && (!provider.extraVar || extraValue)) {
+      completeProviders += 1;
       if (hostStatus.enabled && !hostStatus.providers.some((item) => item.id === provider.id)) {
         warnings.push(
           `${provider.idVar} and ${provider.secretVar} are set here, but the host status does not list ${provider.label}.`,
         );
       }
+    } else if (provider.extraVar && idValue && secretValue && !extraValue) {
+      warnings.push(
+        `${provider.extraVar} is missing here (${provider.idVar} and ${provider.secretVar} are set).`,
+      );
     } else if (idValue) {
       warnings.push(`${provider.secretVar} is missing here (${provider.idVar} is set).`);
     } else if (secretValue) {
       warnings.push(`${provider.idVar} is missing here (${provider.secretVar} is set).`);
     }
   }
-  if (completePairs === 0) {
-    warnings.push('No complete provider credential pair is set here. The host needs at least one pair.');
+  if (completeProviders === 0) {
+    warnings.push('No complete provider settings are set here. The host needs at least one provider.');
   }
 
   return warnings;
@@ -319,7 +325,7 @@ async function main() {
     console.error('');
     console.error('FAIL  Publish is not enabled on this host.');
     console.error(
-      '      Check DB and FILES bindings, Basic Auth (CLUTCH_ACCESS_PASSWORD and CLUTCH_REQUIRE_AUTH=1), PUBLISH_TOKEN_KEY, PUBLISH_ENABLED, and at least one complete provider pair.',
+      '      Check DB and FILES bindings, Basic Auth (CLUTCH_ACCESS_PASSWORD and CLUTCH_REQUIRE_AUTH=1), PUBLISH_TOKEN_KEY, PUBLISH_ENABLED, and at least one complete provider setup.',
     );
     failed = true;
   } else if (hostStatus.providers.length === 0) {

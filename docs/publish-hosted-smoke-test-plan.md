@@ -67,8 +67,8 @@ Check that the script reports HTTP 401 without credentials,
 | Provider | Callback URL | Host settings | Provider app needs |
 | --- | --- | --- | --- |
 | YouTube | `https://clutch-9s2bbi-preview.freebuff.site/api/publish/oauth/youtube/callback` | `PUBLISH_YOUTUBE_CLIENT_ID`, `PUBLISH_YOUTUBE_CLIENT_SECRET` | Google Cloud project with the YouTube Data API enabled. OAuth web client with the exact callback URL. Scopes: `youtube.upload`, `youtube.readonly`. A test Google account with channel upload access; add it as a test user if the consent screen is in testing mode. |
-| TikTok | `https://clutch-9s2bbi-preview.freebuff.site/api/publish/oauth/tiktok/callback` | `PUBLISH_TIKTOK_CLIENT_KEY`, `PUBLISH_TIKTOK_CLIENT_SECRET` | TikTok developer app with Login Kit and Content Posting API. Exact callback URL. Scopes: `user.info.basic`, `video.publish`. Test account added as a test user or in the sandbox if needed. Unaudited apps may limit posts to private. |
-| Instagram | `https://clutch-9s2bbi-preview.freebuff.site/api/publish/oauth/instagram/callback` | `PUBLISH_INSTAGRAM_CLIENT_ID`, `PUBLISH_INSTAGRAM_CLIENT_SECRET` | Meta app with Facebook Login and Instagram publishing access. Exact callback URL. Scopes: `instagram_basic`, `instagram_content_publish`, `pages_show_list`, `pages_read_engagement`. A Facebook Page linked to an Instagram professional account; add the account as an app tester if needed. |
+| TikTok | `https://clutch-9s2bbi-preview.freebuff.site/api/publish/oauth/tiktok/callback` | `PUBLISH_TIKTOK_CLIENT_KEY`, `PUBLISH_TIKTOK_CLIENT_SECRET` | TikTok developer app with Login Kit and Content Posting API. Exact callback URL. Scopes: `user.info.basic`, `user.info.profile`, `video.publish`. Test account added as a test user or in the sandbox if needed. Unaudited apps may limit posts to private. |
+| Instagram | `https://clutch-9s2bbi-preview.freebuff.site/api/publish/oauth/instagram/callback` | `PUBLISH_INSTAGRAM_CLIENT_ID`, `PUBLISH_INSTAGRAM_CLIENT_SECRET`, `PUBLISH_INSTAGRAM_CONFIG_ID` | Meta app with Facebook Login for Business, the Instagram API with Unified Login, and an Instagram Login compatible configuration. Use the Meta app ID and secret, not the Instagram app ID and secret. Exact callback URL in the configuration. Permissions in the configuration: `instagram_basic`, `instagram_content_publish`. Use a test business portfolio with an Instagram professional account. |
 | X | `https://clutch-9s2bbi-preview.freebuff.site/api/publish/oauth/x/callback` | `PUBLISH_X_CLIENT_ID`, `PUBLISH_X_CLIENT_SECRET` | X developer app with OAuth 2.0 user authentication and write access. Exact callback URL. Scopes: `tweet.read`, `tweet.write`, `users.read`, `offline.access`, `media.write`. Confirm the API plan allows media upload and post creation. Use a dedicated test account. |
 
 ## Host setup
@@ -87,11 +87,11 @@ Set these values in the hosting dashboard or Worker secret store:
 | `PUBLISH_TOKEN_KEY` | 32 random bytes, base64. Generate with `openssl rand -base64 32`. Keep it stable during the run. |
 | `PUBLISH_ENABLED` | Unset, `1`, or `true`. Do not set `0`, `false`, `off`, or `no`. |
 | `PUBLISH_REDIRECT_BASE` | Public HTTPS origin, for example `https://clutch.example.com`. Set this when the callback origin differs from the request origin. |
-| Provider credentials | Both values for each provider you test. See the provider table below. |
+| Provider credentials | All values for each provider you test. Instagram also needs `PUBLISH_INSTAGRAM_CONFIG_ID`. See the provider table below. |
 
 Publish is enabled only when `DB`, `FILES`, Basic Auth
 (`CLUTCH_ACCESS_PASSWORD` and `CLUTCH_REQUIRE_AUTH=1`), a valid
-`PUBLISH_TOKEN_KEY`, and at least one complete provider credential pair are
+`PUBLISH_TOKEN_KEY`, and at least one complete provider credential set are
 present. Basic Auth also protects the hosted app and Publish routes.
 
 The app creates or migrates the `publish_*` tables in D1 on the first Publish
@@ -103,11 +103,11 @@ Use these callback URLs:
 
 `https://<host>/api/publish/oauth/<provider>/callback`
 
-| Provider | Host settings | Scopes used by the app | Test account needs |
+| Provider | Host settings | Scopes or permissions used by the app | Test account needs |
 | --- | --- | --- | --- |
 | YouTube | `PUBLISH_YOUTUBE_CLIENT_ID`, `PUBLISH_YOUTUBE_CLIENT_SECRET` | `youtube.upload`, `youtube.readonly` | A Google Cloud OAuth web client with the YouTube Data API enabled. Add the exact callback URI. Add the test Google account as a test user if the consent screen is in testing mode. Use a channel with upload access. |
-| TikTok | `PUBLISH_TIKTOK_CLIENT_KEY`, `PUBLISH_TIKTOK_CLIENT_SECRET` | `user.info.basic`, `video.publish` | A TikTok developer app with Login Kit and Content Posting API. Add the exact callback URI. Add the test account to the app's test users or sandbox if required. Unaudited apps may limit posts to private. |
-| Instagram | `PUBLISH_INSTAGRAM_CLIENT_ID`, `PUBLISH_INSTAGRAM_CLIENT_SECRET` | `instagram_basic`, `instagram_content_publish`, `pages_show_list`, `pages_read_engagement` | A Meta app with Facebook Login and Instagram publishing access. Add the exact callback URI. Use a test Facebook account with a Page linked to an Instagram professional account. Add the account as an app tester if required. |
+| TikTok | `PUBLISH_TIKTOK_CLIENT_KEY`, `PUBLISH_TIKTOK_CLIENT_SECRET` | `user.info.basic`, `user.info.profile`, `video.publish` | A TikTok developer app with Login Kit and Content Posting API. Add the exact callback URI. Add the test account to the app's test users or sandbox if required. Unaudited apps may limit posts to private. |
+| Instagram | `PUBLISH_INSTAGRAM_CLIENT_ID`, `PUBLISH_INSTAGRAM_CLIENT_SECRET`, `PUBLISH_INSTAGRAM_CONFIG_ID` | `instagram_basic`, `instagram_content_publish` | A Meta app with Facebook Login for Business and the Instagram API with Unified Login. Create an Instagram Login compatible configuration with the exact callback URI and those permissions. Use the Meta app ID and secret. Use a test business portfolio with an Instagram professional account. |
 | X | `PUBLISH_X_CLIENT_ID`, `PUBLISH_X_CLIENT_SECRET` | `tweet.read`, `tweet.write`, `users.read`, `offline.access`, `media.write` | An X developer app with OAuth 2.0 and write access. Add the exact callback URI. Confirm the API plan allows media upload and post creation. Use a dedicated test account. |
 
 Console labels can change. Match the callback URL and scopes above to what the

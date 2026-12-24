@@ -611,7 +611,7 @@ export async function resolvePublishClipAccountId(
   return row?.id ? String(row.id) : input.accountId;
 }
 
-const PUBLISH_POST_CLAIM_TTL_MS = 15 * 60 * 1000;
+export const PUBLISH_POST_CLAIM_TTL_MS = 15 * 60 * 1000;
 
 export interface ClaimPublishPostInput {
   id: string;
@@ -1199,6 +1199,7 @@ export interface ReleaseUploadingPublishPostInput {
   clipId: string;
   accountId: string;
   provider: PublishProviderId;
+  staleBefore: number;
 }
 
 /** Deletes one uploading claim after the user confirmed the post is not on the platform. */
@@ -1213,7 +1214,16 @@ export async function releaseUploadingPublishPost(
       `DELETE FROM publish_posts
        WHERE id = ? AND workspace_id = ? AND clip_id = ? AND account_id = ? AND provider = ?
          AND provider != 'youtube'
-         AND provider_video_id = '' AND upload_state = 'uploading'`,
+         AND provider_video_id = '' AND upload_state = 'uploading'
+         AND (
+           posted_at <= ?
+           OR EXISTS (
+             SELECT 1 FROM publish_history h
+             WHERE h.id = publish_posts.id
+               AND h.workspace_id = publish_posts.workspace_id
+               AND h.error IS NOT NULL
+           )
+         )`,
     )
     .bind(
       input.id,
@@ -1221,6 +1231,7 @@ export async function releaseUploadingPublishPost(
       input.clipId,
       input.accountId,
       input.provider,
+      input.staleBefore,
     )
     .run()) as PublishD1Result | undefined;
   return Number(result?.meta?.changes ?? 0) > 0;

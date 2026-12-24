@@ -1,5 +1,5 @@
 import { NextRequest } from 'next/server';
-import { PUBLISH_MAX_CLIP_BYTES } from '@/lib/publish';
+import { PUBLISH_INSTAGRAM_MP4_MESSAGE, PUBLISH_MAX_CLIP_BYTES } from '@/lib/publish';
 import {
   PUBLISH_WORKSPACE_ID,
   getPublishRuntime,
@@ -79,6 +79,9 @@ export async function POST(req: NextRequest) {
   }
   if (account.provider !== 'youtube' && account.provider !== 'tiktok' && account.provider !== 'instagram' && account.provider !== 'x') {
     return publishJsonError('That connected account cannot receive clips.', 400);
+  }
+  if (account.provider === 'instagram' && mimeInfo.mimeType !== 'video/mp4') {
+    return publishJsonError(PUBLISH_INSTAGRAM_MP4_MESSAGE, 415);
   }
 
   const title = cleanPublishClipTitle(params.get('title'));

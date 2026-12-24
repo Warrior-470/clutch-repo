@@ -54,6 +54,7 @@ export async function GET(
   const sealedState = await sealPublishOAuthState(oauthState, publishRuntime.tokenKey);
   const authorizeUrl = buildPublishAuthorizeUrl(provider.id, {
     clientId: provider.clientId,
+    configId: provider.configId,
     redirectUri,
     state: oauthState.state,
     codeChallenge,

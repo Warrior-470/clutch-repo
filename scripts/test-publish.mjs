@@ -52,13 +52,20 @@ const {
   hasYouTubeScopes,
   PublishUploadError,
   refreshPublishProviderToken,
+  uploadInstagramReel,
   uploadTikTokVideo,
+  uploadXVideo,
   uploadYouTubeVideo,
   YouTubeUploadError,
   YOUTUBE_OAUTH_SCOPES,
   TIKTOK_OAUTH_SCOPES,
   INSTAGRAM_OAUTH_SCOPES,
   X_OAUTH_SCOPES,
+  TIKTOK_PROCESSING_POLL_ATTEMPTS,
+  TIKTOK_PROCESSING_POLL_INTERVAL_MS,
+  INSTAGRAM_PROCESSING_POLL_ATTEMPTS,
+  INSTAGRAM_PROCESSING_POLL_INTERVAL_MS,
+  X_PROCESSING_POLL_ATTEMPTS,
 } = await import('../lib/server/publish/providers.ts');
 const { getPublishStatus, resolvePublishSettings } = await import(
   '../lib/server/publish/config.ts'
@@ -691,9 +698,24 @@ test('YouTube upload sessions clean titles and reject non-Google upload links', 
 
 test('TikTok uploads stay private by default and accept a public caption', async () => {
   const initBodies = [];
+  const calls = [];
   const fetcher = async (input, init = {}) => {
     const url = String(input);
+    if (url === 'https://open.tiktokapis.com/v2/post/publish/creator_info/query/') {
+      calls.push('creator_info');
+      return Response.json({
+        data: {
+          privacy_level_options: ['PUBLIC_TO_EVERYONE', 'SELF_ONLY'],
+          comment_disabled: false,
+          duet_disabled: false,
+          stitch_disabled: false,
+          max_video_post_duration_sec: 300,
+        },
+        error: { code: 'ok', message: '' },
+      });
+    }
     if (url === 'https://open.tiktokapis.com/v2/post/publish/video/init/') {
+      calls.push('init');
       initBodies.push(JSON.parse(String(init.body)));
       return Response.json({
         data: {
@@ -729,6 +751,7 @@ test('TikTok uploads stay private by default and accept a public caption', async
     title: 'My clip',
     mimeType: 'video/mp4',
     sizeBytes: 1024,
+    durationSeconds: 12.5,
     body: makeBody(),
     fetcher,
   });
@@ -738,6 +761,7 @@ test('TikTok uploads stay private by default and accept a public caption', async
     privacy: 'public',
     mimeType: 'video/mp4',
     sizeBytes: 1024,
+    durationSeconds: 12.5,
     body: makeBody(),
     fetcher,
   });
@@ -747,15 +771,354 @@ test('TikTok uploads stay private by default and accept a public caption', async
     privacy: 'public',
     mimeType: 'video/mp4',
     sizeBytes: 1024,
+    durationSeconds: 12.5,
     body: makeBody(),
     fetcher,
   });
 
+  assert.equal(calls[0], 'creator_info');
+  assert.equal(calls[1], 'init');
   assert.equal(initBodies[0].post_info.title, 'My clip');
   assert.equal(initBodies[0].post_info.privacy_level, 'SELF_ONLY');
   assert.equal(initBodies[1].post_info.title, 'Public caption');
   assert.equal(initBodies[1].post_info.privacy_level, 'PUBLIC_TO_EVERYONE');
   assert.equal(initBodies[2].post_info.title.length, 2200);
+});
+
+test('TikTok creator info blocks disallowed privacy and too-long clips before init', async () => {
+  const makeBody = () =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(1024));
+        controller.close();
+      },
+    });
+  const makeFetcher = (creatorData) => {
+    const state = { initCalls: 0, lastInitBody: null };
+    state.fetcher = async (input, init = {}) => {
+      const url = String(input);
+      if (url === 'https://open.tiktokapis.com/v2/post/publish/creator_info/query/') {
+        return Response.json({ data: creatorData, error: { code: 'ok', message: '' } });
+      }
+      if (url === 'https://open.tiktokapis.com/v2/post/publish/video/init/') {
+        state.initCalls += 1;
+        state.lastInitBody = JSON.parse(String(init.body));
+        return Response.json({
+          data: {
+            publish_id: 'tt_publish_2',
+            upload_url: 'https://open-upload.tiktokapis.com/video/?upload_id=1&upload_token=x',
+          },
+          error: { code: 'ok', message: '' },
+        });
+      }
+      if (url.startsWith('https://open-upload.tiktokapis.com/video/')) {
+        return new Response(null, { status: 201 });
+      }
+      if (url === 'https://open.tiktokapis.com/v2/post/publish/status/fetch/') {
+        return Response.json({
+          data: {
+            status: 'PUBLISH_COMPLETE',
+            publicaly_available_post_id: ['7150000000000000002'],
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+    return state;
+  };
+  const base = {
+    accessToken: 'tt-access',
+    title: 'Clip',
+    mimeType: 'video/mp4',
+    sizeBytes: 1024,
+    durationSeconds: 30,
+    body: makeBody(),
+  };
+
+  const privateOnly = makeFetcher({
+    privacy_level_options: ['SELF_ONLY'],
+    max_video_post_duration_sec: 60,
+  });
+  await assert.rejects(
+    () => uploadTikTokVideo({ ...base, privacy: 'public', fetcher: privateOnly.fetcher }),
+    (error) =>
+      error instanceof PublishUploadError &&
+      error.status === 400 &&
+      error.keepClaim === false &&
+      /does not allow public/i.test(error.message),
+  );
+  assert.equal(privateOnly.initCalls, 0);
+
+  const shortLimit = makeFetcher({
+    privacy_level_options: ['SELF_ONLY'],
+    max_video_post_duration_sec: 20,
+  });
+  await assert.rejects(
+    () => uploadTikTokVideo({ ...base, durationSeconds: 30, fetcher: shortLimit.fetcher }),
+    (error) =>
+      error instanceof PublishUploadError &&
+      error.status === 400 &&
+      /longer than TikTok allows/i.test(error.message),
+  );
+  assert.equal(shortLimit.initCalls, 0);
+
+  const restricted = makeFetcher({
+    privacy_level_options: ['SELF_ONLY'],
+    comment_disabled: true,
+    duet_disabled: true,
+    stitch_disabled: false,
+    max_video_post_duration_sec: 30,
+  });
+  await uploadTikTokVideo({ ...base, privacy: 'private', fetcher: restricted.fetcher });
+  assert.equal(restricted.initCalls, 1);
+  assert.equal(restricted.lastInitBody.post_info.privacy_level, 'SELF_ONLY');
+  assert.equal(restricted.lastInitBody.post_info.disable_comment, true);
+  assert.equal(restricted.lastInitBody.post_info.disable_duet, true);
+  assert.equal(restricted.lastInitBody.post_info.disable_stitch, false);
+});
+
+test('TikTok uploads over 64 MB use floor chunk count and put the rest in the last chunk', async () => {
+  const sizeBytes = 65 * 1024 * 1024;
+  const initBodies = [];
+  const uploads = [];
+  const fetcher = async (input, init = {}) => {
+    const url = String(input);
+    if (url === 'https://open.tiktokapis.com/v2/post/publish/creator_info/query/') {
+      return Response.json({
+        data: {
+          privacy_level_options: ['SELF_ONLY'],
+          max_video_post_duration_sec: 300,
+        },
+        error: { code: 'ok', message: '' },
+      });
+    }
+    if (url === 'https://open.tiktokapis.com/v2/post/publish/video/init/') {
+      initBodies.push(JSON.parse(String(init.body)));
+      return Response.json({
+        data: {
+          publish_id: 'tt_publish_chunks',
+          upload_url: 'https://open-upload.tiktokapis.com/video/?upload_id=1&upload_token=x',
+        },
+        error: { code: 'ok', message: '' },
+      });
+    }
+    if (url.startsWith('https://open-upload.tiktokapis.com/video/')) {
+      uploads.push({
+        range: init.headers['Content-Range'],
+        length: init.body.byteLength,
+      });
+      return new Response(null, { status: 201 });
+    }
+    if (url === 'https://open.tiktokapis.com/v2/post/publish/status/fetch/') {
+      return Response.json({
+        data: {
+          status: 'PUBLISH_COMPLETE',
+          publicaly_available_post_id: ['7150000000000000003'],
+        },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+  let remaining = sizeBytes;
+  const body = new ReadableStream({
+    pull(controller) {
+      if (remaining <= 0) {
+        controller.close();
+        return;
+      }
+      const size = Math.min(remaining, 1024 * 1024);
+      remaining -= size;
+      controller.enqueue(new Uint8Array(size));
+    },
+  });
+
+  await uploadTikTokVideo({
+    accessToken: 'tt-access',
+    title: 'Long clip',
+    mimeType: 'video/mp4',
+    sizeBytes,
+    durationSeconds: 30,
+    body,
+    fetcher,
+  });
+
+  assert.equal(initBodies[0].source_info.chunk_size, 10 * 1024 * 1024);
+  assert.equal(initBodies[0].source_info.total_chunk_count, 6);
+  assert.deepEqual(
+    uploads.map((upload) => upload.length),
+    [
+      10 * 1024 * 1024,
+      10 * 1024 * 1024,
+      10 * 1024 * 1024,
+      10 * 1024 * 1024,
+      10 * 1024 * 1024,
+      15 * 1024 * 1024,
+    ],
+  );
+  assert.equal(uploads[uploads.length - 1].range, `bytes 52428800-68157439/${sizeBytes}`);
+});
+
+test('TikTok, Instagram, and X keep polling through longer processing windows', async () => {
+  let sleeps = [];
+  const sleep = async (ms) => {
+    sleeps.push(ms);
+  };
+  const makeBody = () =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(1024));
+        controller.close();
+      },
+    });
+  {
+    let tiktokStatuses = 0;
+    await assert.rejects(
+      () =>
+        uploadTikTokVideo({
+          accessToken: 'tt-access',
+          title: 'Pending clip',
+          mimeType: 'video/mp4',
+          sizeBytes: 1024,
+          durationSeconds: 12,
+          body: makeBody(),
+          sleep,
+          fetcher: async (input) => {
+            const url = String(input);
+            if (url === 'https://open.tiktokapis.com/v2/post/publish/creator_info/query/') {
+              return Response.json({
+                data: {
+                  privacy_level_options: ['SELF_ONLY'],
+                  max_video_post_duration_sec: 300,
+                },
+                error: { code: 'ok', message: '' },
+              });
+            }
+            if (url === 'https://open.tiktokapis.com/v2/post/publish/video/init/') {
+              return Response.json({
+                data: {
+                  publish_id: 'tt_pending',
+                  upload_url: 'https://open-upload.tiktokapis.com/video/?upload_id=1&upload_token=x',
+                },
+                error: { code: 'ok', message: '' },
+              });
+            }
+            if (url.startsWith('https://open-upload.tiktokapis.com/video/')) {
+              return new Response(null, { status: 201 });
+            }
+            if (url === 'https://open.tiktokapis.com/v2/post/publish/status/fetch/') {
+              tiktokStatuses += 1;
+              return Response.json({ data: { status: 'PROCESSING_UPLOAD' } });
+            }
+            throw new Error(`Unexpected fetch: ${url}`);
+          },
+        }),
+      /still processing/i,
+    );
+    assert.equal(tiktokStatuses, TIKTOK_PROCESSING_POLL_ATTEMPTS);
+    assert.equal(sleeps.length, TIKTOK_PROCESSING_POLL_ATTEMPTS - 1);
+    assert.ok(sleeps.every((ms) => ms === TIKTOK_PROCESSING_POLL_INTERVAL_MS));
+
+    sleeps = [];
+    let instagramStatuses = 0;
+    let instagramPublishes = 0;
+    await assert.rejects(
+      () =>
+        uploadInstagramReel({
+          accessToken: 'ig-access',
+          igUserId: '17841400000000000',
+          title: 'Pending reel',
+          mimeType: 'video/mp4',
+          sizeBytes: 1024,
+          body: makeBody(),
+          sleep,
+          fetcher: async (input, init = {}) => {
+            const url = String(input);
+            const method = (init.method ?? 'GET').toUpperCase();
+            if (url.endsWith('/media') && method === 'POST') {
+              return Response.json({
+                id: 'ig_pending',
+                uri: 'https://rupload.facebook.com/ig-api-upload/v27.0/ig_pending',
+              });
+            }
+            if (url.startsWith('https://rupload.facebook.com/ig-api-upload/')) {
+              return Response.json({ success: true });
+            }
+            if (url.includes('?fields=status_code') && method === 'GET') {
+              instagramStatuses += 1;
+              return Response.json({ status_code: 'IN_PROGRESS' });
+            }
+            if (url.endsWith('/media_publish') && method === 'POST') {
+              instagramPublishes += 1;
+              return Response.json({ id: 'ig_should_not_publish' });
+            }
+            throw new Error(`Unexpected fetch: ${url} ${method}`);
+          },
+        }),
+      /still processing/i,
+    );
+    assert.equal(instagramStatuses, INSTAGRAM_PROCESSING_POLL_ATTEMPTS);
+    assert.equal(sleeps.length, INSTAGRAM_PROCESSING_POLL_ATTEMPTS - 1);
+    assert.ok(sleeps.every((ms) => ms === INSTAGRAM_PROCESSING_POLL_INTERVAL_MS));
+    assert.equal(instagramPublishes, 0);
+
+    sleeps = [];
+    let xStatuses = 0;
+    let xTweets = 0;
+    await assert.rejects(
+      () =>
+        uploadXVideo({
+          accessToken: 'x-access',
+          title: 'Pending post',
+          mimeType: 'video/mp4',
+          sizeBytes: 1024,
+          body: makeBody(),
+          sleep,
+          fetcher: async (input, init = {}) => {
+            const url = String(input);
+            const method = (init.method ?? 'GET').toUpperCase();
+            if (url === 'https://api.x.com/2/media/upload/initialize' && method === 'POST') {
+              return Response.json({ data: { id: 'x_pending' } });
+            }
+            if (url.endsWith('/append') && method === 'POST') {
+              return Response.json({ data: {} });
+            }
+            if (url.endsWith('/finalize') && method === 'POST') {
+              return Response.json({
+                data: {
+                  id: 'x_pending',
+                  processing_info: {
+                    state: 'pending',
+                    check_after_secs: 4,
+                  },
+                },
+              });
+            }
+            if (url.startsWith('https://api.x.com/2/media/upload?command=STATUS') && method === 'GET') {
+              xStatuses += 1;
+              return Response.json({
+                data: {
+                  processing_info: {
+                    state: 'in_progress',
+                    check_after_secs: 3,
+                  },
+                },
+              });
+            }
+            if (url === 'https://api.x.com/2/tweets' && method === 'POST') {
+              xTweets += 1;
+              return Response.json({ data: { id: 'x_should_not_post' } });
+            }
+            throw new Error(`Unexpected fetch: ${url} ${method}`);
+          },
+        }),
+      /still processing/i,
+    );
+    assert.equal(xStatuses, X_PROCESSING_POLL_ATTEMPTS - 1);
+    assert.equal(sleeps.length, X_PROCESSING_POLL_ATTEMPTS - 1);
+    assert.equal(sleeps[0], 4_000);
+    assert.ok(sleeps.slice(1).every((ms) => ms === 3_000));
+    assert.equal(xTweets, 0);
+  }
 });
 
 test('lost upload responses keep the claim so a retry cannot post twice', async () => {
@@ -817,6 +1180,15 @@ test('lost upload responses keep the claim so a retry cannot post twice', async 
 
   const tiktokLost = async (input) => {
     const url = String(input);
+    if (url === 'https://open.tiktokapis.com/v2/post/publish/creator_info/query/') {
+      return Response.json({
+        data: {
+          privacy_level_options: ['SELF_ONLY'],
+          max_video_post_duration_sec: 300,
+        },
+        error: { code: 'ok', message: '' },
+      });
+    }
     if (url === 'https://open.tiktokapis.com/v2/post/publish/video/init/') {
       return Response.json({
         data: {
@@ -838,6 +1210,7 @@ test('lost upload responses keep the claim so a retry cannot post twice', async 
         title: 'Lost clip',
         mimeType: 'video/mp4',
         sizeBytes: 1024,
+        durationSeconds: 12,
         body: makeBody(),
         fetcher: tiktokLost,
       }),
@@ -873,8 +1246,20 @@ test('post details apply safe defaults and reject unsupported privacy', () => {
 
 test('clip fit checks block bad shapes on Instagram and warn on TikTok', () => {
   assert.deepEqual(checkPublishClipFit({ provider: 'instagram', aspectRatio: '9:16' }), []);
+  assert.deepEqual(
+    checkPublishClipFit({ provider: 'instagram', aspectRatio: '9:16', mimeType: 'video/mp4' }),
+    [],
+  );
   assert.deepEqual(checkPublishClipFit({ provider: 'youtube', aspectRatio: '16:9' }), []);
   assert.deepEqual(checkPublishClipFit({ provider: 'x', aspectRatio: '4:5' }), []);
+  const webmInstagram = checkPublishClipFit({
+    provider: 'instagram',
+    aspectRatio: '9:16',
+    mimeType: 'video/webm',
+  });
+  assert.equal(webmInstagram.length, 1);
+  assert.equal(webmInstagram[0].blocking, true);
+  assert.match(webmInstagram[0].message, /MP4/);
 
   for (const aspectRatio of ['16:9', null]) {
     const instagram = checkPublishClipFit({ provider: 'instagram', aspectRatio });
@@ -1023,6 +1408,7 @@ test('TikTok, Instagram, and X providers build authorize URLs and scope checks',
     PUBLISH_TIKTOK_CLIENT_SECRET: 'tt-secret',
     PUBLISH_INSTAGRAM_CLIENT_ID: 'ig-id',
     PUBLISH_INSTAGRAM_CLIENT_SECRET: 'ig-secret',
+    PUBLISH_INSTAGRAM_CONFIG_ID: 'ig-config',
     PUBLISH_X_CLIENT_ID: 'x-id',
     PUBLISH_X_CLIENT_SECRET: 'x-secret',
   });
@@ -1034,6 +1420,14 @@ test('TikTok, Instagram, and X providers build authorize URLs and scope checks',
       ['instagram', 'Instagram'],
       ['x', 'X'],
     ],
+  );
+  assert.equal(configured.find((provider) => provider.id === 'instagram')?.configId, 'ig-config');
+  assert.deepEqual(
+    getConfiguredPublishProviders({
+      PUBLISH_INSTAGRAM_CLIENT_ID: 'ig-id',
+      PUBLISH_INSTAGRAM_CLIENT_SECRET: 'ig-secret',
+    }),
+    [],
   );
 
   const verifier = 'a'.repeat(64);
@@ -1056,6 +1450,7 @@ test('TikTok, Instagram, and X providers build authorize URLs and scope checks',
   const instagram = new URL(
     buildPublishAuthorizeUrl('instagram', {
       clientId: 'ig-id',
+      configId: 'ig-config',
       redirectUri,
       state: 'state-ig',
       codeChallenge: challenge,
@@ -1066,8 +1461,22 @@ test('TikTok, Instagram, and X providers build authorize URLs and scope checks',
     'https://www.facebook.com/v27.0/dialog/oauth',
   );
   assert.equal(instagram.searchParams.get('client_id'), 'ig-id');
-  assert.equal(instagram.searchParams.get('scope'), INSTAGRAM_OAUTH_SCOPES.join(','));
+  assert.equal(instagram.searchParams.get('config_id'), 'ig-config');
+  assert.equal(instagram.searchParams.get('scope'), null);
+  assert.equal(instagram.searchParams.get('response_type'), 'code');
+  assert.equal(instagram.searchParams.get('display'), 'popup');
+  assert.equal(instagram.searchParams.get('prompt'), 'login');
   assert.equal(instagram.searchParams.get('redirect_uri'), redirectUri);
+  assert.throws(
+    () =>
+      buildPublishAuthorizeUrl('instagram', {
+        clientId: 'ig-id',
+        redirectUri,
+        state: 'state-ig',
+        codeChallenge: challenge,
+      }),
+    /not configured/i,
+  );
 
   const x = new URL(
     buildPublishAuthorizeUrl('x', {
@@ -1085,8 +1494,13 @@ test('TikTok, Instagram, and X providers build authorize URLs and scope checks',
   assert.ok(!x.toString().includes(verifier));
 
   assert.equal(hasPublishProviderScopes('tiktok', [...TIKTOK_OAUTH_SCOPES]), true);
+  assert.equal(
+    hasPublishProviderScopes('tiktok', ['user.info.basic', 'video.publish']),
+    false,
+  );
   assert.equal(hasPublishProviderScopes('tiktok', ['user.info.basic']), false);
   assert.equal(hasPublishProviderScopes('tiktok', []), false);
+  assert.ok(TIKTOK_OAUTH_SCOPES.includes('user.info.profile'));
   assert.equal(hasPublishProviderScopes('instagram', [...INSTAGRAM_OAUTH_SCOPES]), true);
   assert.equal(hasPublishProviderScopes('instagram', ['instagram_basic']), false);
   assert.equal(hasPublishProviderScopes('instagram', []), false);
@@ -1105,7 +1519,7 @@ test('TikTok and X token refreshes use the right provider credentials', async ()
         access_token: 'tt-new',
         refresh_token: 'tt-new-refresh',
         expires_in: 7200,
-        scope: 'user.info.basic,video.publish',
+        scope: 'user.info.basic,user.info.profile,video.publish',
       });
     }
     return Response.json({
@@ -1126,7 +1540,7 @@ test('TikTok and X token refreshes use the right provider credentials', async ()
   assert.equal(tiktok.accessToken, 'tt-new');
   assert.equal(tiktok.refreshToken, 'tt-new-refresh');
   assert.equal(tiktok.expiresAt, now + 7200_000);
-  assert.deepEqual(tiktok.scopes, ['user.info.basic', 'video.publish']);
+  assert.deepEqual(tiktok.scopes, ['user.info.basic', 'user.info.profile', 'video.publish']);
   assert.equal(requests[0].url, 'https://open.tiktokapis.com/v2/oauth/token/');
   assert.equal(requests[0].init.body.get('client_key'), 'tt-key');
   assert.equal(requests[0].init.body.get('client_secret'), 'tt-secret');

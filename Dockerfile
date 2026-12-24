@@ -26,6 +26,7 @@ COPY --from=builder /app/tsconfig.json ./tsconfig.json
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/.next ./.next
 COPY --from=builder /app/public ./public
+COPY --from=builder /app/scripts/build-id.mjs ./scripts/build-id.mjs
 RUN mkdir -p /app/.data/live /app/.data/uploads
 EXPOSE 3000
 CMD ["sh", "-c", "mkdir -p /app/.data/live /app/.data/uploads && exec ./node_modules/.bin/next start -H 0.0.0.0 -p ${PORT:-3000}"]

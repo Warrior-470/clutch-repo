@@ -9,6 +9,7 @@ import type { PublishRuntime } from './config';
 import {
   PublishUploadError,
   YouTubeLookupError,
+  type PublishPollSleep,
   createYouTubeUploadSession,
   fetchYouTubeVideo,
   findYouTubeUploadedVideo,
@@ -18,6 +19,7 @@ import {
   uploadYouTubeVideo,
 } from './providers';
 import {
+  PUBLISH_POST_CLAIM_TTL_MS,
   claimPublishPost,
   finalizePublishPost,
   getPublishAccountForUpload,
@@ -58,6 +60,7 @@ export type PublishPostErrorCode =
   | 'invalid_post_url'
   | 'release_not_confirmed'
   | 'release_not_allowed'
+  | 'claim_active'
   | 'history_not_found'
   | 'retry_not_allowed'
   | 'invalid_post_details'
@@ -112,6 +115,7 @@ export interface PostPublishClipInput {
   details?: unknown;
   fetcher?: typeof fetch;
   now?: number;
+  sleep?: PublishPollSleep;
 }
 
 /**
@@ -128,6 +132,7 @@ export async function postPublishClip({
   details: rawDetails,
   fetcher,
   now = Date.now(),
+  sleep,
 }: PostPublishClipInput): Promise<PublishPost> {
   const clip = await getPublishClipForPosting(db, workspaceId, clipId);
   if (!clip) {
@@ -182,6 +187,7 @@ export async function postPublishClip({
   const blockingFitIssue = checkPublishClipFit({
     provider,
     aspectRatio: clip.aspectRatio,
+    mimeType: mime.mimeType,
   }).find((issue) => issue.blocking);
   if (blockingFitIssue) {
     throw new PublishPostError(blockingFitIssue.message, 'clip_not_fit');
@@ -256,9 +262,11 @@ export async function postPublishClip({
         privacy: details.privacy,
         mimeType: mime.mimeType,
         sizeBytes: clip.sizeBytes,
+        durationSeconds: clip.durationSeconds,
         body: object.body,
         username: targetAccount.handle,
         fetcher,
+        sleep,
       });
     }
     if (provider === 'instagram') {
@@ -270,6 +278,7 @@ export async function postPublishClip({
         sizeBytes: clip.sizeBytes,
         body: object.body,
         fetcher,
+        sleep,
       });
     }
     return uploadXVideo({
@@ -279,6 +288,7 @@ export async function postPublishClip({
       sizeBytes: clip.sizeBytes,
       body: object.body,
       fetcher,
+      sleep,
     });
   };
 
@@ -620,6 +630,7 @@ export interface ReleasePublishClipClaimInput {
   clipId: string;
   accountId?: string | null;
   confirmRelease: boolean;
+  now?: number;
 }
 
 export interface ReleasedPublishClipClaim {
@@ -635,6 +646,7 @@ export async function releasePublishClipClaim({
   clipId,
   accountId: requestedAccountId,
   confirmRelease,
+  now = Date.now(),
 }: ReleasePublishClipClaimInput): Promise<ReleasedPublishClipClaim> {
   if (!confirmRelease) {
     throw new PublishPostError(
@@ -674,12 +686,21 @@ export async function releasePublishClipClaim({
       'release_not_allowed',
     );
   }
+  const staleBefore = now - PUBLISH_POST_CLAIM_TTL_MS;
+  const history = await getPublishHistoryEntry(db, workspaceId, state.id);
+  if (state.postedAt > staleBefore && !history?.error) {
+    throw new PublishPostError(
+      'This post is still uploading. Wait for it to finish, then check the platform before releasing.',
+      'claim_active',
+    );
+  }
   const released = await releaseUploadingPublishPost(db, {
     id: state.id,
     workspaceId,
     clipId: clip.id,
     accountId: state.accountId,
     provider: state.provider,
+    staleBefore,
   });
   if (!released) {
     throw new PublishPostError(
@@ -690,7 +711,7 @@ export async function releasePublishClipClaim({
   await markPublishHistoryReleased(db, {
     id: state.id,
     workspaceId,
-    now: Date.now(),
+    now,
   }).catch(() => {});
   return { clipId: clip.id, accountId: state.accountId, provider: state.provider };
 }

@@ -514,6 +514,7 @@ function finishMp4Info(
 
 async function parseMp4Clip(cursor: ByteStreamCursor): Promise<PublishClipMediaInfo | null> {
   let sawFtyp = false;
+  let sawMdat = false;
   let moov: Mp4Moov | null = null;
   const fragments = new Map<number, Mp4FragmentTrack>();
 
@@ -536,12 +537,21 @@ async function parseMp4Clip(cursor: ByteStreamCursor): Promise<PublishClipMediaI
       extendsToEnd = true;
     }
     if (extendsToEnd) {
+      if (type === 'mdat') {
+        if (!sawFtyp || !moov || moov.fragmented) return null;
+        const firstByte = await cursor.read(1);
+        if (!firstByte) return null;
+        const media = finishMp4Info(moov, null);
+        if (!media) return null;
+        await cursor.cancel();
+        return media;
+      }
       if (type === 'moov') {
-        if (!sawFtyp) return null;
+        if (!sawFtyp || !sawMdat) return null;
         const payload = await cursor.readRemaining(MP4_MAX_MOOV_BYTES);
         if (!payload || payload.byteLength === 0) return null;
         const parsed = parseMp4Moov(payload);
-        if (!parsed) return null;
+        if (!parsed || parsed.fragmented) return null;
         return finishMp4Info(parsed, null);
       }
       break;
@@ -561,13 +571,26 @@ async function parseMp4Clip(cursor: ByteStreamCursor): Promise<PublishClipMediaI
       const parsed = parseMp4Moov(payload);
       if (!parsed) return null;
       moov = parsed;
-      if (!parsed.fragmented) {
+      if (!parsed.fragmented && sawMdat) {
         const early = finishMp4Info(parsed, null);
         if (early) {
           await cursor.cancel();
           return early;
         }
       }
+      continue;
+    }
+    if (type === 'mdat') {
+      if (!sawFtyp || payloadSize <= 0) return null;
+      sawMdat = true;
+      if (moov && !moov.fragmented) {
+        const early = finishMp4Info(moov, null);
+        if (early) {
+          await cursor.cancel();
+          return early;
+        }
+      }
+      if (!(await cursor.skip(payloadSize))) return null;
       continue;
     }
     if (type === 'moof') {
@@ -580,7 +603,7 @@ async function parseMp4Clip(cursor: ByteStreamCursor): Promise<PublishClipMediaI
     if (!(await cursor.skip(payloadSize))) return null;
   }
 
-  if (!sawFtyp || !moov) return null;
+  if (!sawFtyp || !moov || !sawMdat) return null;
   return finishMp4Info(moov, computeMp4FragmentDuration(moov, fragments));
 }
 
@@ -620,6 +643,7 @@ interface WebmParseState {
   timecodeScale: number;
   infoDurationSeconds: number | null;
   videoTrack: WebmVideoTrack | null;
+  sawVideoBlock: boolean;
   pending: EbmlStreamHeader | null;
   lastVideoTimestamp: number | null;
   frameDelta: number;
@@ -858,7 +882,8 @@ function recordWebmBlock(
   timecode: number,
   blockDuration = 0,
 ): void {
-  if (state.videoTrack && trackNumber !== state.videoTrack.trackNumber) return;
+  if (!state.videoTrack || trackNumber !== state.videoTrack.trackNumber) return;
+  state.sawVideoBlock = true;
   const previous = state.lastVideoTimestamp;
   if (previous !== null) {
     const delta = timecode - previous;
@@ -980,15 +1005,15 @@ async function parseWebmSegment(
       if (header.size !== null && end !== null && cursor.position + header.size > end) {
         throw new Error('INVALID_MEDIA');
       }
-      if (state.infoDurationSeconds !== null && state.videoTrack) {
-        await cursor.cancel();
-        return;
-      }
       await parseWebmCluster(
         cursor,
         header.size === null ? null : cursor.position + header.size,
         state,
       );
+      if (state.infoDurationSeconds !== null && state.sawVideoBlock) {
+        await cursor.cancel();
+        return;
+      }
     } else {
       if (header.size === null) throw new Error('INVALID_MEDIA');
       if (end !== null && cursor.position + header.size > end) throw new Error('INVALID_MEDIA');
@@ -1017,6 +1042,7 @@ async function parseWebmClip(cursor: ByteStreamCursor): Promise<PublishClipMedia
     timecodeScale: 1_000_000,
     infoDurationSeconds: null,
     videoTrack: null,
+    sawVideoBlock: false,
     pending: null,
     lastVideoTimestamp: null,
     frameDelta: 0,
@@ -1042,7 +1068,7 @@ async function parseWebmClip(cursor: ByteStreamCursor): Promise<PublishClipMedia
     }
   }
 
-  if (!sawHeader || !state.videoTrack) return null;
+  if (!sawHeader || !state.videoTrack || !state.sawVideoBlock) return null;
   let duration = state.infoDurationSeconds;
   if (!(duration !== null && duration > 0 && Number.isFinite(duration))) {
     duration = estimateWebmDuration(state);

@@ -74,8 +74,7 @@ export function resolvePublishSettings(
 
 function readEnvValue(env: Record<string, unknown>, key: string): string | undefined {
   const value = env[key];
-  if (typeof value === 'string') return value;
-  return process.env[key];
+  return typeof value === 'string' ? value : undefined;
 }
 
 function isPublishDb(value: unknown): value is PublishDb {
@@ -113,6 +112,7 @@ export async function getPublishRuntime(): Promise<PublishRuntime> {
         PUBLISH_TIKTOK_CLIENT_SECRET: readEnvValue(env, 'PUBLISH_TIKTOK_CLIENT_SECRET'),
         PUBLISH_INSTAGRAM_CLIENT_ID: readEnvValue(env, 'PUBLISH_INSTAGRAM_CLIENT_ID'),
         PUBLISH_INSTAGRAM_CLIENT_SECRET: readEnvValue(env, 'PUBLISH_INSTAGRAM_CLIENT_SECRET'),
+        PUBLISH_INSTAGRAM_CONFIG_ID: readEnvValue(env, 'PUBLISH_INSTAGRAM_CONFIG_ID'),
         PUBLISH_X_CLIENT_ID: readEnvValue(env, 'PUBLISH_X_CLIENT_ID'),
         PUBLISH_X_CLIENT_SECRET: readEnvValue(env, 'PUBLISH_X_CLIENT_SECRET'),
       },

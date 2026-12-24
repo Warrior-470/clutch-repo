@@ -162,11 +162,12 @@ export function makeMp4Fixture({
   width = 1080,
   height = 1920,
   size = 0,
+  includeMdat = true,
 } = {}) {
   const base = concat(
     makeFtyp(),
     makeMoov({ duration, width, height }),
-    box('mdat', new Uint8Array(16)),
+    ...(includeMdat ? [box('mdat', new Uint8Array(16))] : []),
   );
   if (!size) return base;
   return padWithFreeBox(base, size);
@@ -183,6 +184,7 @@ export function makeFragmentedMp4Fixture({
   timescale = 1000,
   durationSource = 'tfhd',
   staleInitDuration = false,
+  includeMdat = true,
 } = {}) {
   const sampleDuration = 100;
   const sampleCount = Math.round((duration * timescale) / sampleDuration);
@@ -213,7 +215,7 @@ export function makeFragmentedMp4Fixture({
       initDuration: staleInitDuration ? Math.round(0.6 * timescale) : 0,
     }),
     moof,
-    box('mdat', new Uint8Array(16)),
+    ...(includeMdat ? [box('mdat', new Uint8Array(16))] : []),
   );
 }
 
@@ -290,14 +292,19 @@ function makeWebmTracks({ width, height, defaultDurationNs = 0 }) {
   return ebmlElement(0x1654ae6b, ebmlElement(0xae, ...parts));
 }
 
-function makeSimpleBlock(relativeTimecode) {
-  return ebmlElement(0xa3, new Uint8Array([0x81]), i16(relativeTimecode), new Uint8Array([0x80, 0, 0, 0, 0]));
+function makeSimpleBlock(relativeTimecode, trackNumber = 1) {
+  return ebmlElement(
+    0xa3,
+    new Uint8Array([0x80 | trackNumber]),
+    i16(relativeTimecode),
+    new Uint8Array([0x80, 0, 0, 0, 0]),
+  );
 }
 
-function makeCluster({ timecode, blockTimecodes, unknownSize = false }) {
+function makeCluster({ timecode, blockTimecodes, unknownSize = false, trackNumber = 1 }) {
   const payload = concat(
     ebmlElement(0xe7, ebmlUint(timecode)),
-    ...blockTimecodes.map((blockTimecode) => makeSimpleBlock(blockTimecode)),
+    ...blockTimecodes.map((blockTimecode) => makeSimpleBlock(blockTimecode, trackNumber)),
   );
   const header = concat(ebmlId(0x1f43b675), unknownSize ? ebmlUnknownSize() : ebmlSize(payload.byteLength));
   return concat(header, payload);
@@ -312,6 +319,8 @@ export function makeWebmFixture({
   width = 1080,
   height = 1920,
   includeDuration = true,
+  includeCluster = true,
+  leadingAudioCluster = false,
   defaultDurationNs = 0,
 } = {}) {
   const header = ebmlElement(
@@ -321,6 +330,22 @@ export function makeWebmFixture({
   );
   const info = makeWebmInfo({ duration, includeDuration });
   const tracks = makeWebmTracks({ width, height, defaultDurationNs });
+
+  if (!includeCluster) {
+    const segment = concat(ebmlId(0x18538067), ebmlUnknownSize(), info, tracks);
+    return concat(header, segment);
+  }
+
+  if (leadingAudioCluster) {
+    const cluster = makeCluster({
+      timecode: 0,
+      blockTimecodes: [0, 100],
+      unknownSize: true,
+      trackNumber: 2,
+    });
+    const segment = concat(ebmlId(0x18538067), ebmlUnknownSize(), info, cluster, tracks);
+    return concat(header, segment);
+  }
 
   if (includeDuration) {
     const cluster = makeCluster({ timecode: 0, blockTimecodes: [0, 100], unknownSize: true });

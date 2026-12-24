@@ -71,7 +71,7 @@ function resolveTargetDetails(
 
 function planPublishTarget(
   account: PublishAccount,
-  clip: Pick<PublishClip, 'title' | 'aspectRatio'> | null,
+  clip: Pick<PublishClip, 'title' | 'aspectRatio' | 'mimeType'> | null,
   fallbackTitle: string,
   detailsByAccount: Record<string, PublishPostDetails>,
 ) {
@@ -81,7 +81,11 @@ function planPublishTarget(
     detailsByAccount,
   );
   const issues = clip
-    ? checkPublishClipFit({ provider: account.provider, aspectRatio: clip.aspectRatio })
+    ? checkPublishClipFit({
+        provider: account.provider,
+        aspectRatio: clip.aspectRatio,
+        mimeType: clip.mimeType,
+      })
     : [];
   return { account, details, issues };
 }

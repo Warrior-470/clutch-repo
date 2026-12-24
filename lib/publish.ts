@@ -154,28 +154,41 @@ export function getDefaultPublishPostDetails(
   };
 }
 
+export const PUBLISH_INSTAGRAM_MP4_MESSAGE =
+  'Instagram Reels need an MP4 clip. Export an MP4 clip and try again.';
+
 export interface PublishFitIssue {
   message: string;
   blocking: boolean;
 }
 
-/** Checks the clip shape for one target platform. Upload limits cover length and size. */
+/** Checks the clip shape and file type for one target platform. */
 export function checkPublishClipFit({
   provider,
   aspectRatio,
+  mimeType,
 }: {
   provider: PublishProviderId;
   aspectRatio: string | null;
+  mimeType?: string | null;
 }): PublishFitIssue[] {
-  if (aspectRatio === '9:16') return [];
   if (provider === 'instagram') {
-    return [
-      {
+    const issues: PublishFitIssue[] = [];
+    if (mimeType === 'video/webm') {
+      issues.push({
+        blocking: true,
+        message: PUBLISH_INSTAGRAM_MP4_MESSAGE,
+      });
+    }
+    if (aspectRatio !== '9:16') {
+      issues.push({
         blocking: true,
         message: 'Instagram Reels need a 9:16 clip. Export a 9:16 clip and try again.',
-      },
-    ];
+      });
+    }
+    return issues;
   }
+  if (aspectRatio === '9:16') return [];
   if (provider === 'tiktok') {
     return [
       {
