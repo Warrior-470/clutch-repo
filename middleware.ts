@@ -1,7 +1,11 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import {
   CLUTCH_SESSION_COOKIE,
+  authUserProvider,
+  isAuthUserAllowed,
   openClutchSession,
+  parseGoogleLoginAllowlist,
+  parseTwitchLoginAllowlist,
   sessionSecretFrom,
 } from './lib/auth';
 import { readAuthRuntimeValues } from './lib/auth-env';
@@ -63,7 +67,7 @@ function unauthorized(request: NextRequest): NextResponse {
   });
 }
 
-function loginRedirect(request: NextRequest): NextResponse {
+function loginRedirect(request: NextRequest, error?: string): NextResponse {
   const returnTo = `${request.nextUrl.pathname}${request.nextUrl.search}`;
   const params = new URLSearchParams();
   if (
@@ -74,6 +78,7 @@ function loginRedirect(request: NextRequest): NextResponse {
   ) {
     params.set('returnTo', returnTo);
   }
+  if (error) params.set('error', error);
   const query = params.toString();
   const target = request.nextUrl.clone();
   target.pathname = '/login';
@@ -95,7 +100,9 @@ function isPublicAuthPath(pathname: string): boolean {
     pathname === '/api/auth/session' ||
     pathname === '/api/auth/logout' ||
     pathname === '/api/auth/twitch/start' ||
-    pathname === '/api/auth/twitch/callback'
+    pathname === '/api/auth/twitch/callback' ||
+    pathname === '/api/auth/google/start' ||
+    pathname === '/api/auth/google/callback'
   );
 }
 
@@ -134,21 +141,52 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
   const expectedUser = settings.CLUTCH_ACCESS_USER?.trim() || 'clutch';
   const clientId = settings.TWITCH_LOGIN_CLIENT_ID?.trim();
   const clientSecret = settings.TWITCH_LOGIN_CLIENT_SECRET?.trim();
+  const googleClientId = settings.GOOGLE_LOGIN_CLIENT_ID?.trim();
+  const googleClientSecret = settings.GOOGLE_LOGIN_CLIENT_SECRET?.trim();
   const sessionSecret = sessionSecretFrom({
     CLUTCH_SESSION_SECRET: settings.CLUTCH_SESSION_SECRET,
     CLUTCH_ACCESS_PASSWORD: expectedPassword,
     TWITCH_LOGIN_CLIENT_SECRET: clientSecret,
+    GOOGLE_LOGIN_CLIENT_SECRET: googleClientSecret,
   });
   const twitchLoginEnabled = Boolean(clientId && clientSecret && sessionSecret);
+  const googleLoginEnabled = Boolean(googleClientId && googleClientSecret && sessionSecret);
+  const loginEnabled = twitchLoginEnabled || googleLoginEnabled;
 
-  if (twitchLoginEnabled && sessionSecret) {
+  if (loginEnabled && sessionSecret) {
     if (isPublicAuthPath(pathname)) return allowed(request);
-    if (await hasValidBasicAuth(request, expectedUser, expectedPassword)) return allowed(request);
+    const allowlistActive =
+      parseTwitchLoginAllowlist(settings.TWITCH_LOGIN_ALLOWLIST) !== null ||
+      parseGoogleLoginAllowlist(settings.GOOGLE_LOGIN_ALLOWLIST) !== null;
+    if (
+      !allowlistActive &&
+      (await hasValidBasicAuth(request, expectedUser, expectedPassword))
+    ) {
+      return allowed(request);
+    }
     const session = await openClutchSession(
       request.cookies.get(CLUTCH_SESSION_COOKIE)?.value,
       sessionSecret,
     );
-    if (session) return allowed(request);
+    if (session) {
+      const provider = authUserProvider(session.user);
+      const providerEnabled = provider === 'google' ? googleLoginEnabled : twitchLoginEnabled;
+      if (providerEnabled) {
+        if (
+          isAuthUserAllowed(session.user, {
+            twitch: settings.TWITCH_LOGIN_ALLOWLIST,
+            google: settings.GOOGLE_LOGIN_ALLOWLIST,
+          })
+        ) {
+          return allowed(request);
+        }
+        if (pathname.startsWith('/api/')) return unauthorized(request);
+        if (request.method === 'GET' || request.method === 'HEAD') {
+          return loginRedirect(request, 'not_allowed');
+        }
+        return unauthorized(request);
+      }
+    }
     if (pathname.startsWith('/api/')) return unauthorized(request);
     if (request.method === 'GET' || request.method === 'HEAD') return loginRedirect(request);
     return unauthorized(request);

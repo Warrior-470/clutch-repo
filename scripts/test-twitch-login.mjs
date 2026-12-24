@@ -55,9 +55,11 @@ const {
   CLUTCH_SESSION_MAX_AGE_SECONDS,
   createClutchSession,
   createTwitchOAuthState,
+  isTwitchLoginAllowed,
   normalizeReturnTo,
   openClutchSession,
   openTwitchOAuthState,
+  parseTwitchLoginAllowlist,
   sessionSecretFrom,
 } = await import('../lib/auth.ts');
 const { resolveTwitchLoginSettings } = await import('../lib/server/auth.ts');
@@ -91,6 +93,11 @@ function resetEnv() {
     'TWITCH_LOGIN_CLIENT_ID',
     'TWITCH_LOGIN_CLIENT_SECRET',
     'TWITCH_LOGIN_REDIRECT_BASE',
+    'TWITCH_LOGIN_ALLOWLIST',
+    'GOOGLE_LOGIN_CLIENT_ID',
+    'GOOGLE_LOGIN_CLIENT_SECRET',
+    'GOOGLE_LOGIN_REDIRECT_BASE',
+    'GOOGLE_LOGIN_ALLOWLIST',
     'CLUTCH_SESSION_SECRET',
     'CLUTCH_ACCESS_PASSWORD',
     'CLUTCH_REQUIRE_AUTH',
@@ -171,6 +178,20 @@ test('Twitch login needs client id, client secret, and a signing secret', () => 
     }).sessionSecret,
     'session',
   );
+});
+
+test('Twitch login allowlist accepts chosen logins and fails closed when set', () => {
+  assert.equal(parseTwitchLoginAllowlist(''), null);
+  assert.equal(parseTwitchLoginAllowlist('   '), null);
+  assert.equal(parseTwitchLoginAllowlist(undefined), null);
+  assert.deepEqual(parseTwitchLoginAllowlist('Alice, @Bob\ncarol'), ['alice', 'bob', 'carol']);
+  assert.deepEqual(parseTwitchLoginAllowlist(' , '), []);
+  assert.equal(isTwitchLoginAllowed('anyone', undefined), true);
+  assert.equal(isTwitchLoginAllowed('anyone', '  '), true);
+  assert.equal(isTwitchLoginAllowed('Alice', '@ALICE, bob'), true);
+  assert.equal(isTwitchLoginAllowed('@bob', 'alice, BOB'), true);
+  assert.equal(isTwitchLoginAllowed('mallory', 'alice, bob'), false);
+  assert.equal(isTwitchLoginAllowed('alice', ' , '), false);
 });
 
 test('authorize URL and redirect URI use Twitch OAuth endpoints', () => {
@@ -319,10 +340,18 @@ test('Twitch login start, callback, session, and logout work together', async ()
   });
   const sessionRes = await readSession(sessionReq);
   assert.equal(sessionRes.status, 200);
-  assert.deepEqual(await sessionRes.json(), { user, twitchLoginEnabled: true });
+  assert.deepEqual(await sessionRes.json(), {
+    user,
+    twitchLoginEnabled: true,
+    googleLoginEnabled: false,
+  });
 
   const anonymousRes = await readSession(new NextRequest('https://clutch.example/api/auth/session'));
-  assert.deepEqual(await anonymousRes.json(), { user: null, twitchLoginEnabled: true });
+  assert.deepEqual(await anonymousRes.json(), {
+    user: null,
+    twitchLoginEnabled: true,
+    googleLoginEnabled: false,
+  });
 
   const crossSiteLogout = await logout(
     new NextRequest('https://clutch.example/api/auth/logout', {
@@ -375,6 +404,109 @@ test('Twitch callback rejects missing state, bad state, and cancelled consent', 
   );
   assert.equal(cancelled.headers.get('location'), 'https://clutch.example/login?error=cancelled');
   assert.equal(fetches, 0);
+});
+
+test('Twitch callback rejects a login that is not on the allowlist', async () => {
+  setHostedEnv();
+  globalThis.__twitchAuthTestEnv.TWITCH_LOGIN_ALLOWLIST = '@Alice, bob';
+  let fetches = 0;
+  globalThis.fetch = async (input) => {
+    fetches += 1;
+    const url = String(input);
+    if (url === 'https://id.twitch.tv/oauth2/token') {
+      return Response.json({ access_token: 'twitch-access-token', expires_in: 3600 });
+    }
+    if (url === 'https://api.twitch.tv/helix/users') {
+      return Response.json({
+        data: [
+          {
+            id: user.id,
+            login: user.login,
+            display_name: user.displayName,
+            profile_image_url: user.avatarUrl,
+          },
+        ],
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+  const sealed = await createTwitchOAuthState('allowed-state', '/studio', 'test-access-password');
+  const callbackReq = new NextRequest(
+    'https://clutch.example/api/auth/twitch/callback?code=oauth-code&state=allowed-state',
+    { headers: { cookie: `${TWITCH_OAUTH_COOKIE}=${sealed}` } },
+  );
+  const denied = await loginCallback(callbackReq);
+  assert.equal(denied.status, 302);
+  assert.equal(denied.headers.get('location'), 'https://clutch.example/login?error=not_allowed');
+  assert.equal(responseCookie(denied, CLUTCH_SESSION_COOKIE), null);
+  assert.equal(fetches, 2);
+
+  globalThis.__twitchAuthTestEnv.TWITCH_LOGIN_ALLOWLIST = '@STREAMER';
+  const allowedCookie = await createClutchSession(user, 'test-access-password');
+  const sessionReq = new NextRequest('https://clutch.example/api/auth/session', {
+    headers: { cookie: `${CLUTCH_SESSION_COOKIE}=${allowedCookie}` },
+  });
+  assert.equal((await readSession(sessionReq)).status, 200);
+  assert.deepEqual((await readSession(sessionReq).then((res) => res.json())).user, user);
+});
+
+test('middleware and session route reject a signed-in login removed from the allowlist', async () => {
+  setHostedEnv();
+  process.env.TWITCH_LOGIN_CLIENT_ID = 'twitch-client-id';
+  process.env.TWITCH_LOGIN_CLIENT_SECRET = 'twitch-client-secret';
+  process.env.CLUTCH_ACCESS_PASSWORD = 'test-access-password';
+  process.env.CLUTCH_REQUIRE_AUTH = '1';
+  process.env.TWITCH_LOGIN_ALLOWLIST = 'someone_else';
+  delete process.env.CLUTCH_SESSION_SECRET;
+  const token = await createClutchSession(user, 'test-access-password');
+
+  const page = await middleware(
+    new NextRequest('https://clutch.example/studio', {
+      headers: { cookie: `${CLUTCH_SESSION_COOKIE}=${token}` },
+    }),
+  );
+  assert.equal(page.status, 302);
+  assert.equal(
+    page.headers.get('location'),
+    'https://clutch.example/login?returnTo=%2Fstudio&error=not_allowed',
+  );
+
+  // Basic Auth must not bypass an active allowlist.
+  const basic = `Basic ${Buffer.from('clutch:test-access-password').toString('base64')}`;
+  const basicPage = await middleware(
+    new NextRequest('https://clutch.example/studio', {
+      headers: { authorization: basic },
+    }),
+  );
+  assert.equal(basicPage.status, 302);
+  assert.equal(
+    basicPage.headers.get('location'),
+    'https://clutch.example/login?returnTo=%2Fstudio',
+  );
+
+  const api = await middleware(
+    new NextRequest('https://clutch.example/api/live/status', {
+      headers: { cookie: `${CLUTCH_SESSION_COOKIE}=${token}` },
+    }),
+  );
+  assert.equal(api.status, 401);
+
+  const sessionRes = await readSession(
+    new NextRequest('https://clutch.example/api/auth/session', {
+      headers: { cookie: `${CLUTCH_SESSION_COOKIE}=${token}` },
+    }),
+  );
+  const body = await sessionRes.json();
+  assert.equal(body.user, null);
+  assert.equal(body.twitchLoginEnabled, true);
+
+  process.env.TWITCH_LOGIN_ALLOWLIST = '@STREAMER';
+  const allowedPage = await middleware(
+    new NextRequest('https://clutch.example/studio', {
+      headers: { cookie: `${CLUTCH_SESSION_COOKIE}=${token}` },
+    }),
+  );
+  assert.equal(allowedPage.headers.get('x-middleware-next'), '1');
 });
 
 test('middleware sends signed-out pages to Twitch login and accepts a session or Basic Auth', async () => {

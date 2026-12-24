@@ -1,7 +1,6 @@
 import { NextRequest } from 'next/server';
 import { PUBLISH_INSTAGRAM_MP4_MESSAGE, PUBLISH_MAX_CLIP_BYTES } from '@/lib/publish';
 import {
-  PUBLISH_WORKSPACE_ID,
   getPublishRuntime,
   publishJsonError,
   publishUnavailableResponse,
@@ -22,6 +21,7 @@ import {
   parsePublishClipAspectRatio,
   parsePublishClipDuration,
 } from '@/lib/server/publish/validation';
+import { resolvePublishWorkspace } from '@/lib/server/publish/workspace';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -33,6 +33,8 @@ export async function POST(req: NextRequest) {
   if (!publishRuntime.enabled || !publishRuntime.db || !publishRuntime.files) {
     return publishUnavailableResponse(publishRuntime);
   }
+  const workspace = await resolvePublishWorkspace(req);
+  if (!workspace.ok) return workspace.response;
   if (!publishWriteAllowed(req)) {
     return publishJsonError('This action is only available inside Clutch.', 403);
   }
@@ -66,7 +68,7 @@ export async function POST(req: NextRequest) {
 
   let account;
   try {
-    account = await getPublishAccountForUpload(db, PUBLISH_WORKSPACE_ID, accountId);
+    account = await getPublishAccountForUpload(db, workspace.workspaceId, accountId);
   } catch (error) {
     console.error(
       '[publish] could not read account before upload',
@@ -102,7 +104,7 @@ export async function POST(req: NextRequest) {
   }
   const clipId = crypto.randomUUID();
   const createdAt = Date.now();
-  const r2Key = `publish/clips/${PUBLISH_WORKSPACE_ID}/${clipId}.${mimeInfo.extension}`;
+  const r2Key = `publish/clips/${workspace.workspaceId}/${clipId}.${mimeInfo.extension}`;
 
   let bytes = 0;
   let tooLarge = false;
@@ -235,7 +237,7 @@ export async function POST(req: NextRequest) {
   try {
     const clip = await insertPublishClip(db, {
       id: clipId,
-      workspaceId: PUBLISH_WORKSPACE_ID,
+      workspaceId: workspace.workspaceId,
       accountId: account.id,
       provider: account.provider,
       providerAccountId: account.providerAccountId,

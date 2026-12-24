@@ -3,18 +3,24 @@ const decoder = new TextDecoder();
 
 export const CLUTCH_SESSION_COOKIE = 'clutch_session';
 export const TWITCH_OAUTH_COOKIE = 'clutch_twitch_oauth';
+export const GOOGLE_OAUTH_COOKIE = 'clutch_google_oauth';
 export const CLUTCH_SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
 export const TWITCH_OAUTH_MAX_AGE_SECONDS = 10 * 60;
+export const GOOGLE_OAUTH_MAX_AGE_SECONDS = 10 * 60;
 
 const SESSION_CONTEXT = 'clutch-session-v1';
 const OAUTH_CONTEXT = 'clutch-twitch-oauth-v1';
+const GOOGLE_OAUTH_CONTEXT = 'clutch-google-oauth-v1';
 const MAX_COOKIE_LENGTH = 4096;
+
+export type AuthProvider = 'twitch' | 'google';
 
 export interface ClutchAuthUser {
   id: string;
   login: string;
   displayName: string;
   avatarUrl: string | null;
+  provider?: AuthProvider;
 }
 
 export interface ClutchSession {
@@ -32,6 +38,7 @@ export interface AuthSecretValues {
   CLUTCH_SESSION_SECRET?: string;
   CLUTCH_ACCESS_PASSWORD?: string;
   TWITCH_LOGIN_CLIENT_SECRET?: string;
+  GOOGLE_LOGIN_CLIENT_SECRET?: string;
 }
 
 /** Uses a dedicated secret when set, then the existing host secrets. */
@@ -40,6 +47,7 @@ export function sessionSecretFrom(values: AuthSecretValues): string | null {
     values.CLUTCH_SESSION_SECRET,
     values.CLUTCH_ACCESS_PASSWORD,
     values.TWITCH_LOGIN_CLIENT_SECRET,
+    values.GOOGLE_LOGIN_CLIENT_SECRET,
   ]) {
     const trimmed = value?.trim();
     if (trimmed) return trimmed;
@@ -110,6 +118,60 @@ export function authSafeEqualStrings(left: string, right: string): boolean {
   return safeEqualBytes(encoder.encode(left), encoder.encode(right));
 }
 
+/** Parses "alice, @bob" or emails into lower-case entries. Empty means no allowlist. */
+export function parseLoginAllowlist(value: unknown): string[] | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  return value
+    .split(/[\s,]+/)
+    .map((entry) => entry.trim().replace(/^@/, '').toLowerCase())
+    .filter(Boolean);
+}
+
+export function parseTwitchLoginAllowlist(value: unknown): string[] | null {
+  return parseLoginAllowlist(value);
+}
+
+export function parseGoogleLoginAllowlist(value: unknown): string[] | null {
+  return parseLoginAllowlist(value);
+}
+
+/** Empty allowlist allows every login. A set allowlist fails closed. */
+export function isLoginAllowed(identity: string, allowlistValue: unknown): boolean {
+  const allowlist = parseLoginAllowlist(allowlistValue);
+  if (allowlist === null) return true;
+  return allowlist.includes(identity.trim().replace(/^@/, '').toLowerCase());
+}
+
+export function isTwitchLoginAllowed(login: string, allowlistValue: unknown): boolean {
+  return isLoginAllowed(login, allowlistValue);
+}
+
+export function isGoogleLoginAllowed(email: string, allowlistValue: unknown): boolean {
+  return isLoginAllowed(email, allowlistValue);
+}
+
+export function authUserProvider(user: ClutchAuthUser): AuthProvider {
+  return user.provider === 'google' ? 'google' : 'twitch';
+}
+
+/**
+ * When no allowlist is set, every login is allowed. Once either allowlist is set,
+ * each provider must have its own non-empty list and the user must be on it.
+ */
+export function isAuthUserAllowed(
+  user: ClutchAuthUser,
+  allowlists: { twitch?: unknown; google?: unknown },
+): boolean {
+  const twitchAllowlist = parseTwitchLoginAllowlist(allowlists.twitch);
+  const googleAllowlist = parseGoogleLoginAllowlist(allowlists.google);
+  if (twitchAllowlist === null && googleAllowlist === null) return true;
+  const identity = user.login.trim().replace(/^@/, '').toLowerCase();
+  if (authUserProvider(user) === 'google') {
+    return googleAllowlist !== null && googleAllowlist.includes(identity);
+  }
+  return twitchAllowlist !== null && twitchAllowlist.includes(identity);
+}
+
 async function signPayload(body: string, secret: string, context: string): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey(
     'raw',
@@ -162,18 +224,16 @@ export async function createClutchSession(
   secret: string,
   now = Date.now(),
 ): Promise<string> {
-  return sealPayload(
-    {
-      v: 1,
-      sub: user.id,
-      login: user.login,
-      name: user.displayName,
-      avatar: user.avatarUrl,
-      exp: Math.floor(now / 1000) + CLUTCH_SESSION_MAX_AGE_SECONDS,
-    },
-    secret,
-    SESSION_CONTEXT,
-  );
+  const payload: Record<string, unknown> = {
+    v: 1,
+    sub: user.id,
+    login: user.login,
+    name: user.displayName,
+    avatar: user.avatarUrl,
+    exp: Math.floor(now / 1000) + CLUTCH_SESSION_MAX_AGE_SECONDS,
+  };
+  if (user.provider === 'google') payload.provider = 'google';
+  return sealPayload(payload, secret, SESSION_CONTEXT);
 }
 
 export async function openClutchSession(
@@ -194,25 +254,35 @@ export async function openClutchSession(
     return null;
   }
   if (typeof record.exp !== 'number' || !Number.isFinite(record.exp)) return null;
+  if (
+    record.provider !== undefined &&
+    record.provider !== 'twitch' &&
+    record.provider !== 'google'
+  ) {
+    return null;
+  }
   const nowSeconds = Math.floor(now / 1000);
   if (record.exp <= nowSeconds) return null;
   if (record.exp > nowSeconds + CLUTCH_SESSION_MAX_AGE_SECONDS + 60) return null;
+  const openedUser: ClutchAuthUser = {
+    id: record.sub,
+    login: record.login,
+    displayName: record.name,
+    avatarUrl: typeof record.avatar === 'string' ? record.avatar : null,
+  };
+  if (record.provider === 'google') openedUser.provider = 'google';
   return {
-    user: {
-      id: record.sub,
-      login: record.login,
-      displayName: record.name,
-      avatarUrl: typeof record.avatar === 'string' ? record.avatar : null,
-    },
+    user: openedUser,
     expiresAt: record.exp * 1000,
   };
 }
 
-export async function createTwitchOAuthState(
+async function createOAuthState(
   state: string,
   returnTo: unknown,
   secret: string,
-  now = Date.now(),
+  context: string,
+  now: number,
 ): Promise<string> {
   return sealPayload(
     {
@@ -222,16 +292,17 @@ export async function createTwitchOAuthState(
       iat: now,
     },
     secret,
-    OAUTH_CONTEXT,
+    context,
   );
 }
 
-export async function openTwitchOAuthState(
+async function openOAuthState(
   cookieValue: string | undefined,
   secret: string,
-  now = Date.now(),
+  context: string,
+  now: number,
 ): Promise<TwitchOAuthState | null> {
-  const record = await openPayload(cookieValue, secret, OAUTH_CONTEXT);
+  const record = await openPayload(cookieValue, secret, context);
   if (!record || record.v !== 1) return null;
   if (!isShortText(record.state, 256)) return null;
   if (typeof record.iat !== 'number' || !Number.isFinite(record.iat)) return null;
@@ -243,4 +314,38 @@ export async function openTwitchOAuthState(
     returnTo: normalizeReturnTo(record.returnTo),
     issuedAt: record.iat,
   };
+}
+
+export async function createTwitchOAuthState(
+  state: string,
+  returnTo: unknown,
+  secret: string,
+  now = Date.now(),
+): Promise<string> {
+  return createOAuthState(state, returnTo, secret, OAUTH_CONTEXT, now);
+}
+
+export async function openTwitchOAuthState(
+  cookieValue: string | undefined,
+  secret: string,
+  now = Date.now(),
+): Promise<TwitchOAuthState | null> {
+  return openOAuthState(cookieValue, secret, OAUTH_CONTEXT, now);
+}
+
+export async function createGoogleOAuthState(
+  state: string,
+  returnTo: unknown,
+  secret: string,
+  now = Date.now(),
+): Promise<string> {
+  return createOAuthState(state, returnTo, secret, GOOGLE_OAUTH_CONTEXT, now);
+}
+
+export async function openGoogleOAuthState(
+  cookieValue: string | undefined,
+  secret: string,
+  now = Date.now(),
+): Promise<TwitchOAuthState | null> {
+  return openOAuthState(cookieValue, secret, GOOGLE_OAUTH_CONTEXT, now);
 }

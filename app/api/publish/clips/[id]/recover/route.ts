@@ -1,6 +1,5 @@
 import { NextRequest } from 'next/server';
 import {
-  PUBLISH_WORKSPACE_ID,
   getPublishRuntime,
   publishJsonError,
   publishUnavailableResponse,
@@ -14,6 +13,7 @@ import {
 import { YouTubeLookupError } from '@/lib/server/publish/providers';
 import { PublishTokenError } from '@/lib/server/publish/tokens';
 import { isPublishRecordId, isYouTubeVideoId } from '@/lib/server/publish/validation';
+import { resolvePublishWorkspace } from '@/lib/server/publish/workspace';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -26,6 +26,8 @@ export async function POST(
   if (!publishRuntime.enabled || !publishRuntime.db) {
     return publishUnavailableResponse(publishRuntime);
   }
+  const workspace = await resolvePublishWorkspace(req);
+  if (!workspace.ok) return workspace.response;
   if (!publishWriteAllowed(req)) {
     return publishJsonError('This action is only available inside Clutch.', 403);
   }
@@ -62,7 +64,7 @@ export async function POST(
     if (action === 'release') {
       const released = await releasePublishClipClaim({
         db: publishRuntime.db,
-        workspaceId: PUBLISH_WORKSPACE_ID,
+        workspaceId: workspace.workspaceId,
         clipId: id,
         accountId,
         confirmRelease,
@@ -80,7 +82,7 @@ export async function POST(
     const post = await recoverPublishClipPost({
       db: publishRuntime.db,
       runtime: publishRuntime,
-      workspaceId: PUBLISH_WORKSPACE_ID,
+      workspaceId: workspace.workspaceId,
       clipId: id,
       accountId,
       videoId,

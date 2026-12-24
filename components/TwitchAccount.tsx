@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { LogOut } from 'lucide-react';
-import type { ClutchAuthUser } from '@/lib/auth';
+import { authUserProvider, type ClutchAuthUser } from '@/lib/auth';
 
 interface SessionResponse {
   user?: ClutchAuthUser | null;
@@ -41,6 +41,8 @@ export default function TwitchAccount() {
 
   if (!user) return null;
   const initial = (user.displayName || user.login).slice(0, 1).toUpperCase();
+  const handle =
+    authUserProvider(user) === 'google' ? user.login : `@${user.login}`;
 
   return (
     <div className="account-chip">
@@ -53,7 +55,7 @@ export default function TwitchAccount() {
       </span>
       <span className="account-meta">
         <span className="account-name">{user.displayName}</span>
-        <span className="account-handle">@{user.login}</span>
+        <span className="account-handle">{handle}</span>
       </span>
       <button
         type="button"

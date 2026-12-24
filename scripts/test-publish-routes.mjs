@@ -108,6 +108,10 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
+function publishRequest() {
+  return new NextRequest('https://clutch.example/api/publish/accounts');
+}
+
 function setHostedEnv(db, files = createFakeFiles()) {
   globalThis.__publishTestEnv = {
     DB: db,
@@ -243,7 +247,7 @@ test('OAuth callback rejects a grant without all YouTube scopes and stores no ac
   setHostedEnv(db);
   const calls = stubGoogleFetch({ scope: YOUTUBE_OAUTH_SCOPES[0] });
   const { req } = await makeCallbackRequest();
-  assert.equal((await listAccounts()).status, 200);
+  assert.equal((await listAccounts(publishRequest())).status, 200);
 
   const response = await silenceErrors(() => runCallback(req));
   const html = await response.text();
@@ -271,7 +275,7 @@ test('OAuth callback rejects TikTok without granted scopes and stores no account
     }
     throw new Error(`Unexpected fetch: ${url}`);
   };
-  assert.equal((await listAccounts()).status, 200);
+  assert.equal((await listAccounts(publishRequest())).status, 200);
   const { req } = await makeCallbackRequest('tiktok');
   const response = await silenceErrors(() => runCallback(req, 'tiktok'));
   const html = await response.text();
@@ -306,7 +310,7 @@ test('OAuth callback rejects Instagram without all granted permissions and store
     }
     throw new Error(`Unexpected fetch: ${url}`);
   };
-  assert.equal((await listAccounts()).status, 200);
+  assert.equal((await listAccounts(publishRequest())).status, 200);
   const { req } = await makeCallbackRequest('instagram');
   const response = await silenceErrors(() => runCallback(req, 'instagram'));
   const html = await response.text();
@@ -368,13 +372,13 @@ test('Publish stays off when host Basic Auth is not configured', async () => {
   await seedConnectedAccount(db);
   setHostedEnv(db);
   delete globalThis.__publishTestEnv.CLUTCH_ACCESS_PASSWORD;
-  const noPassword = await listAccounts();
+  const noPassword = await listAccounts(publishRequest());
   assert.equal(noPassword.status, 503);
   assert.match((await noPassword.json()).error, /needs sign-in/i);
 
   setHostedEnv(db);
   delete globalThis.__publishTestEnv.CLUTCH_REQUIRE_AUTH;
-  const noRequireAuth = await listAccounts();
+  const noRequireAuth = await listAccounts(publishRequest());
   assert.equal(noRequireAuth.status, 503);
   assert.match((await noRequireAuth.json()).error, /needs sign-in/i);
 });
@@ -384,7 +388,7 @@ test('accounts endpoint never returns token ciphertext', async () => {
   await seedConnectedAccount(db);
   setHostedEnv(db);
 
-  const response = await listAccounts();
+  const response = await listAccounts(publishRequest());
   assert.equal(response.status, 200);
   const text = await response.text();
   assert.ok(!text.includes('ya29.seed-access'));
@@ -1312,7 +1316,7 @@ test('YouTube post details set title, description, and privacy and stay in histo
     status: { privacyStatus: 'unlisted', selfDeclaredMadeForKids: false },
   });
 
-  const listed = await listHistory();
+  const listed = await listHistory(publishRequest());
   assert.equal(listed.status, 200);
   const entries = (await listed.json()).entries;
   assert.equal(entries.length, 1);
@@ -1871,7 +1875,7 @@ test('old post rows gain platform account IDs from the account or clip record', 
     .run();
 
   setHostedEnv(db);
-  assert.equal((await listAccounts()).status, 200);
+  assert.equal((await listAccounts(publishRequest())).status, 200);
 
   const posts = db.all(
     'SELECT id, provider_account_id, upload_state FROM publish_posts ORDER BY id',
@@ -1920,7 +1924,7 @@ test('old publish tables gain the new columns with safe defaults', async () => {
     .run();
 
   setHostedEnv(db);
-  assert.equal((await listAccounts()).status, 200);
+  assert.equal((await listAccounts(publishRequest())).status, 200);
 
   const clipColumns = db.all('PRAGMA table_info(publish_clips)').map((row) => row.name);
   const postColumns = db.all('PRAGMA table_info(publish_posts)').map((row) => row.name);
@@ -1979,7 +1983,7 @@ test('old publish history tables gain post detail columns', async () => {
     .run();
 
   setHostedEnv(db);
-  const listed = await listHistory();
+  const listed = await listHistory(publishRequest());
   assert.equal(listed.status, 200);
   const entries = (await listed.json()).entries;
   assert.equal(entries.length, 1);
@@ -2499,7 +2503,7 @@ test('a stuck post is recovered without a video ID after the save response is lo
   assert.equal(failed.status, 502);
   db.exec('DROP TRIGGER fail_post_save');
 
-  const listed = await listRecoverableClips();
+  const listed = await listRecoverableClips(publishRequest());
   assert.equal(listed.status, 200);
   const listedClips = (await listed.json()).clips;
   assert.equal(listedClips.length, 1);
@@ -2516,7 +2520,7 @@ test('a stuck post is recovered without a video ID after the save response is lo
   assert.equal(posts[0].provider_video_id, 'dQw4w9WgXcQ');
   assert.equal(posts[0].upload_state, 'posted');
 
-  const listedAgain = await listRecoverableClips();
+  const listedAgain = await listRecoverableClips(publishRequest());
   assert.equal((await listedAgain.json()).clips.length, 0);
 });
 
@@ -3234,7 +3238,7 @@ test('old one-post-per-clip index migrates to one post per account', async () =>
     .run();
 
   setHostedEnv(db);
-  assert.equal((await listAccounts()).status, 200);
+  assert.equal((await listAccounts(publishRequest())).status, 200);
 
   const indexNames = db
     .all("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'publish_posts'")
@@ -3335,7 +3339,7 @@ test('TikTok, Instagram, and X uploading claims can be finished with a platform 
   await seedUploadingClaim(db, { clipId: clip.id, accountId: instagramId, provider: 'instagram' });
   await seedUploadingClaim(db, { clipId: clip.id, accountId: xId, provider: 'x' });
 
-  const listed = await listRecoverableClips();
+  const listed = await listRecoverableClips(publishRequest());
   assert.equal(listed.status, 200);
   const listedClips = (await listed.json()).clips;
   assert.deepEqual(
@@ -3433,7 +3437,7 @@ test('TikTok, Instagram, and X uploading claims can be finished with a platform 
       ],
     ],
   );
-  const listedAgain = await listRecoverableClips();
+  const listedAgain = await listRecoverableClips(publishRequest());
   assert.equal((await listedAgain.json()).clips.length, 0);
 });
 
@@ -3566,7 +3570,7 @@ test('TikTok, Instagram, and X uploading claims can be released only after confi
   assert.equal(x.status, 200);
   assert.ok(!db.all('SELECT id FROM publish_posts').some((row) => row.id === xClaimId));
 
-  const listed = await listRecoverableClips();
+  const listed = await listRecoverableClips(publishRequest());
   const listedClips = (await listed.json()).clips;
   assert.equal(listedClips.length, 1);
   assert.equal(listedClips[0].accountId, seedAccountId);
@@ -3638,7 +3642,7 @@ test('publish history keeps failed attempts and retries a safe failure', async (
   assert.equal(failedGoogle.sessions[0].body.snippet.title, 'Retry title');
   const failedError = (await failed.json()).error;
 
-  const listed = await listHistory();
+  const listed = await listHistory(publishRequest());
   assert.equal(listed.status, 200);
   let entries = (await listed.json()).entries;
   assert.equal(entries.length, 1);
@@ -3672,7 +3676,7 @@ test('publish history keeps failed attempts and retries a safe failure', async (
     status: { privacyStatus: 'unlisted', selfDeclaredMadeForKids: false },
   });
 
-  const listedAgain = await listHistory();
+  const listedAgain = await listHistory(publishRequest());
   entries = (await listedAgain.json()).entries;
   assert.equal(entries.length, 2);
   const postedEntry = entries.find((entry) => entry.state === 'posted');
@@ -3696,7 +3700,7 @@ test('publish history keeps failed attempts and retries a safe failure', async (
   assert.match((await postedRetry.json()).error, /already saved/i);
 
   assert.equal(await deletePublishAccount(db, PUBLISH_WORKSPACE_ID, seedAccountId), true);
-  const afterRemoval = await listHistory();
+  const afterRemoval = await listHistory(publishRequest());
   entries = (await afterRemoval.json()).entries;
   assert.ok(entries.every((entry) => entry.accountDisplayName === 'Seed Channel'));
 });
@@ -3720,7 +3724,7 @@ test('publish history records a stuck claim and finishes it with recovery', asyn
   const calls = stubProcessingTimeoutFetch();
 
   await expectProcessingTimeout(clip.id, accountId);
-  const listed = await listHistory();
+  const listed = await listHistory(publishRequest());
   const entries = (await listed.json()).entries;
   assert.equal(entries.length, 1);
   const stuck = entries[0];
@@ -3739,7 +3743,7 @@ test('publish history records a stuck claim and finishes it with recovery', asyn
   assert.equal(recovered.status, 200);
   const post = (await recovered.json()).post;
 
-  const afterRecovery = await listHistory();
+  const afterRecovery = await listHistory(publishRequest());
   const updatedEntries = (await afterRecovery.json()).entries;
   assert.equal(updatedEntries.length, 1);
   assert.equal(updatedEntries[0].id, stuck.id);
@@ -3769,7 +3773,7 @@ test('publish history marks released claims and allows a safe retry', async () =
   stubProcessingTimeoutFetch();
 
   await expectProcessingTimeout(clip.id, accountId);
-  const listed = await listHistory();
+  const listed = await listHistory(publishRequest());
   const entries = (await listed.json()).entries;
   assert.equal(entries.length, 1);
   const stuck = entries[0];
@@ -3782,7 +3786,7 @@ test('publish history marks released claims and allows a safe retry', async () =
   });
   assert.equal(released.status, 200);
 
-  const afterRelease = await listHistory();
+  const afterRelease = await listHistory(publishRequest());
   const releasedEntries = (await afterRelease.json()).entries;
   assert.equal(releasedEntries.length, 1);
   assert.equal(releasedEntries[0].id, stuck.id);
@@ -3796,7 +3800,7 @@ test('publish history marks released claims and allows a safe retry', async () =
   assert.equal(post.provider, 'x');
   assert.equal(post.accountId, accountId);
 
-  const afterRetry = await listHistory();
+  const afterRetry = await listHistory(publishRequest());
   const finalEntries = (await afterRetry.json()).entries;
   assert.equal(finalEntries.length, 2);
   assert.equal(finalEntries.find((entry) => entry.id === stuck.id).state, 'released');

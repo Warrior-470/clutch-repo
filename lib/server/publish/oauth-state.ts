@@ -1,4 +1,5 @@
 import { isPublishProviderId, type PublishProviderId } from '@/lib/publish';
+import { PUBLISH_WORKSPACE_ID } from './config';
 import {
   base64UrlDecode,
   base64UrlEncode,
@@ -19,6 +20,15 @@ export interface PublishOAuthStatePayload {
   verifier: string;
   returnTo: string;
   issuedAt: number;
+  workspaceId?: string;
+}
+
+export function isPublishWorkspaceId(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= 120 &&
+    /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value)
+  );
 }
 
 /** Keeps redirects inside this site. Anything unusual falls back to the root page. */
@@ -107,24 +117,34 @@ export async function openPublishOAuthState(
     if (record.issuedAt > now + 60_000 || now - record.issuedAt > PUBLISH_OAUTH_MAX_AGE_MS) {
       return null;
     }
-    return {
+    if (record.workspaceId !== undefined && !isPublishWorkspaceId(record.workspaceId)) {
+      return null;
+    }
+    const payload: PublishOAuthStatePayload = {
       provider: record.provider,
       state: record.state,
       verifier: record.verifier,
       returnTo: normalizePublishReturnTo(record.returnTo),
       issuedAt: record.issuedAt,
     };
+    if (typeof record.workspaceId === 'string') payload.workspaceId = record.workspaceId;
+    return payload;
   } catch {
     return null;
   }
 }
 
-export function createPublishOAuthState(provider: PublishProviderId, returnTo: unknown) {
+export function createPublishOAuthState(
+  provider: PublishProviderId,
+  returnTo: unknown,
+  workspaceId: string = PUBLISH_WORKSPACE_ID,
+) {
   return {
     provider,
     state: randomBase64Url(32),
     verifier: randomBase64Url(48),
     returnTo: normalizePublishReturnTo(returnTo),
     issuedAt: Date.now(),
+    workspaceId,
   };
 }

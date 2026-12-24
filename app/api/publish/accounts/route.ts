@@ -1,6 +1,5 @@
 import { NextRequest } from 'next/server';
 import {
-  PUBLISH_WORKSPACE_ID,
   getPublishRuntime,
   publishJsonError,
   publishUnavailableResponse,
@@ -12,17 +11,20 @@ import {
   type PublishDb,
 } from '@/lib/server/publish/store';
 import { isPublishRecordId } from '@/lib/server/publish/validation';
+import { resolvePublishWorkspace } from '@/lib/server/publish/workspace';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   const publishRuntime = await getPublishRuntime();
   if (!publishRuntime.enabled || !publishRuntime.db) {
     return publishUnavailableResponse(publishRuntime);
   }
+  const workspace = await resolvePublishWorkspace(req);
+  if (!workspace.ok) return workspace.response;
   try {
-    const accounts = await listPublishAccounts(publishRuntime.db, PUBLISH_WORKSPACE_ID);
+    const accounts = await listPublishAccounts(publishRuntime.db, workspace.workspaceId);
     return Response.json({ accounts }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     console.error(
@@ -38,6 +40,8 @@ export async function DELETE(req: NextRequest) {
   if (!publishRuntime.enabled || !publishRuntime.db) {
     return publishUnavailableResponse(publishRuntime);
   }
+  const workspace = await resolvePublishWorkspace(req);
+  if (!workspace.ok) return workspace.response;
   if (!publishWriteAllowed(req)) {
     return publishJsonError('This action is only available inside Clutch.', 403);
   }
@@ -47,7 +51,7 @@ export async function DELETE(req: NextRequest) {
   }
   const db: PublishDb = publishRuntime.db;
   try {
-    const deleted = await deletePublishAccount(db, PUBLISH_WORKSPACE_ID, accountId);
+    const deleted = await deletePublishAccount(db, workspace.workspaceId, accountId);
     if (!deleted) return publishJsonError('That account is not connected.', 404);
     return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {

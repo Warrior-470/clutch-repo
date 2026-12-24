@@ -17,6 +17,7 @@ import {
   buildPublishRedirectUri,
   findConfiguredPublishProvider,
 } from '@/lib/server/publish/providers';
+import { resolvePublishWorkspace } from '@/lib/server/publish/workspace';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -33,6 +34,8 @@ export async function GET(
   const { provider: providerParam } = await context.params;
   const provider = findConfiguredPublishProvider(publishRuntime.providers, providerParam);
   if (!provider) return publishJsonError('That publish provider is not available.', 404);
+  const workspace = await resolvePublishWorkspace(req);
+  if (!workspace.ok) return workspace.response;
 
   let redirectUri: string;
   try {
@@ -49,6 +52,7 @@ export async function GET(
   const oauthState = createPublishOAuthState(
     provider.id,
     req.nextUrl.searchParams.get('returnTo'),
+    workspace.workspaceId,
   );
   const codeChallenge = await sha256Base64Url(oauthState.verifier);
   const sealedState = await sealPublishOAuthState(oauthState, publishRuntime.tokenKey);

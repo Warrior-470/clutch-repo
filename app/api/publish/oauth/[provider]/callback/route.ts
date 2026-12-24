@@ -20,6 +20,7 @@ import {
   hasPublishProviderScopes,
 } from '@/lib/server/publish/providers';
 import { upsertPublishAccount } from '@/lib/server/publish/store';
+import { resolvePublishWorkspace } from '@/lib/server/publish/workspace';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -100,6 +101,17 @@ export async function GET(
       clearCookie: true,
     });
   }
+  const workspace = await resolvePublishWorkspace(req);
+  if (!workspace.ok) {
+    return oauthPageResponse(req, {
+      ok: false,
+      providerLabel: provider.label,
+      message: 'Sign in to use Publish.',
+      returnTo: '/',
+      status: 401,
+      clearCookie: true,
+    });
+  }
 
   const savedState = await openPublishOAuthState(
     req.cookies.get(PUBLISH_OAUTH_COOKIE)?.value,
@@ -117,6 +129,16 @@ export async function GET(
   }
 
   const returnTo = savedState.returnTo;
+  if ((savedState.workspaceId ?? PUBLISH_WORKSPACE_ID) !== workspace.workspaceId) {
+    return oauthPageResponse(req, {
+      ok: false,
+      providerLabel: provider.label,
+      message: 'This connection link belongs to another sign-in. Start again.',
+      returnTo,
+      status: 400,
+      clearCookie: true,
+    });
+  }
   const params = req.nextUrl.searchParams;
   const returnedState = params.get('state');
   const oauthError = params.get('error');
@@ -191,7 +213,7 @@ export async function GET(
       : null;
     const account = await upsertPublishAccount(publishRuntime.db, {
       id: crypto.randomUUID(),
-      workspaceId: PUBLISH_WORKSPACE_ID,
+      workspaceId: workspace.workspaceId,
       provider: provider.id,
       providerAccountId: identity.providerAccountId,
       displayName: identity.displayName,

@@ -5,9 +5,10 @@ import {
   TWITCH_OAUTH_COOKIE,
   authSafeEqualStrings,
   createClutchSession,
+  isAuthUserAllowed,
   openTwitchOAuthState,
 } from '@/lib/auth';
-import { getTwitchLoginRuntime, isSecureAuthRequest } from '@/lib/server/auth';
+import { getLoginRuntimes, isSecureAuthRequest } from '@/lib/server/auth';
 import {
   TwitchLoginError,
   buildTwitchRedirectUri,
@@ -44,7 +45,8 @@ function errorRedirect(req: NextRequest, code: string, clearState = true): NextR
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await getTwitchLoginRuntime();
+  const runtimes = await getLoginRuntimes();
+  const auth = runtimes.twitch;
   if (!auth.enabled || !auth.clientId || !auth.clientSecret || !auth.sessionSecret) {
     return errorRedirect(req, 'not_configured', false);
   }
@@ -80,6 +82,14 @@ export async function GET(req: NextRequest) {
       accessToken,
       clientId: auth.clientId,
     });
+    if (
+      !isAuthUserAllowed(user, {
+        twitch: runtimes.twitch.allowlist,
+        google: runtimes.google.allowlist,
+      })
+    ) {
+      return errorRedirect(req, 'not_allowed');
+    }
     const sessionToken = await createClutchSession(user, auth.sessionSecret);
     const response = redirectTo(req, savedState.returnTo, true);
     response.cookies.set(CLUTCH_SESSION_COOKIE, sessionToken, {

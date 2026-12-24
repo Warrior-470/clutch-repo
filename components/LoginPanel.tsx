@@ -12,19 +12,22 @@ interface LoginPanelProps {
 interface SessionResponse {
   user?: ClutchAuthUser | null;
   twitchLoginEnabled?: boolean;
+  googleLoginEnabled?: boolean;
 }
 
 const ERROR_MESSAGES: Record<string, string> = {
-  cancelled: 'Twitch login was cancelled. Try again.',
+  cancelled: 'Login was cancelled. Try again.',
   expired: 'That login link expired. Try again.',
-  failed: 'Could not log in with Twitch. Try again.',
-  not_configured: 'Twitch login is not set up on this host yet.',
+  failed: 'Could not log in. Try again.',
+  not_allowed: 'This account is not allowed to use Clutch.',
+  not_configured: 'Login is not set up on this host yet.',
 };
 
 export default function LoginPanel({ error, returnTo }: LoginPanelProps) {
   const safeReturnTo = normalizeReturnTo(returnTo);
   const [status, setStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [twitchLoginEnabled, setTwitchLoginEnabled] = useState(false);
+  const [googleLoginEnabled, setGoogleLoginEnabled] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -40,6 +43,7 @@ export default function LoginPanel({ error, returnTo }: LoginPanelProps) {
           return;
         }
         setTwitchLoginEnabled(payload.twitchLoginEnabled === true);
+        setGoogleLoginEnabled(payload.googleLoginEnabled === true);
         setStatus('ready');
       })
       .catch(() => {
@@ -51,6 +55,7 @@ export default function LoginPanel({ error, returnTo }: LoginPanelProps) {
   }, [safeReturnTo]);
 
   const errorMessage = error ? (ERROR_MESSAGES[error] ?? ERROR_MESSAGES.failed) : null;
+  const loginEnabled = twitchLoginEnabled || googleLoginEnabled;
 
   return (
     <div className="login-page">
@@ -68,7 +73,7 @@ export default function LoginPanel({ error, returnTo }: LoginPanelProps) {
         <p className="login-kicker">Highlight studio</p>
         <h1 className="login-title">Log in to Clutch.</h1>
         <p className="login-copy">
-          Use your Twitch account to open the studio and cut clips from your streams.
+          Use your Twitch or Google account to open the studio and cut clips from your streams.
         </p>
 
         {errorMessage && (
@@ -77,18 +82,31 @@ export default function LoginPanel({ error, returnTo }: LoginPanelProps) {
           </p>
         )}
 
-        {status === 'ready' && twitchLoginEnabled && (
-          <a
-            className="btn btn-primary login-twitch-btn"
-            href={`/api/auth/twitch/start?returnTo=${encodeURIComponent(safeReturnTo)}`}
-          >
-            <LogIn size={17} aria-hidden="true" />
-            Log in with Twitch
-          </a>
+        {status === 'ready' && loginEnabled && (
+          <div className="login-provider-buttons">
+            {twitchLoginEnabled && (
+              <a
+                className="btn btn-primary login-twitch-btn"
+                href={`/api/auth/twitch/start?returnTo=${encodeURIComponent(safeReturnTo)}`}
+              >
+                <LogIn size={17} aria-hidden="true" />
+                Log in with Twitch
+              </a>
+            )}
+            {googleLoginEnabled && (
+              <a
+                className="btn login-google-btn"
+                href={`/api/auth/google/start?returnTo=${encodeURIComponent(safeReturnTo)}`}
+              >
+                <LogIn size={17} aria-hidden="true" />
+                Log in with Google
+              </a>
+            )}
+          </div>
         )}
 
-        {status === 'ready' && !twitchLoginEnabled && (
-          <p className="login-message">Twitch login is not set up on this host yet.</p>
+        {status === 'ready' && !loginEnabled && (
+          <p className="login-message">Login is not set up on this host yet.</p>
         )}
 
         {status === 'failed' && (
@@ -98,8 +116,7 @@ export default function LoginPanel({ error, returnTo }: LoginPanelProps) {
         )}
 
         <p className="login-foot">
-          Clutch never sees your Twitch password and does not post to Twitch. Twitch only shares
-          your public profile.
+          Clutch never sees your password. Login only shares your basic profile.
         </p>
       </main>
     </div>

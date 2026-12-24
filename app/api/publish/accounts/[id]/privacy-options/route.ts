@@ -5,7 +5,6 @@ import {
   type PublishPrivacyOptionsResponse,
 } from '@/lib/publish';
 import {
-  PUBLISH_WORKSPACE_ID,
   getPublishRuntime,
   publishJsonError,
   publishUnavailableResponse,
@@ -18,18 +17,21 @@ import {
 import { getPublishAccountForUpload } from '@/lib/server/publish/store';
 import { PublishTokenError, getPublishAccessToken } from '@/lib/server/publish/tokens';
 import { isPublishRecordId } from '@/lib/server/publish/validation';
+import { resolvePublishWorkspace } from '@/lib/server/publish/workspace';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> },
 ) {
   const publishRuntime = await getPublishRuntime();
   if (!publishRuntime.enabled || !publishRuntime.db) {
     return publishUnavailableResponse(publishRuntime);
   }
+  const workspace = await resolvePublishWorkspace(req);
+  if (!workspace.ok) return workspace.response;
   const { id } = await context.params;
   if (!isPublishRecordId(id)) {
     return publishJsonError('Invalid account id.', 400);
@@ -37,7 +39,7 @@ export async function GET(
   try {
     const account = await getPublishAccountForUpload(
       publishRuntime.db,
-      PUBLISH_WORKSPACE_ID,
+      workspace.workspaceId,
       id,
     );
     if (!account) {
@@ -53,7 +55,7 @@ export async function GET(
     const token = await getPublishAccessToken({
       db: publishRuntime.db,
       runtime: publishRuntime,
-      workspaceId: PUBLISH_WORKSPACE_ID,
+      workspaceId: workspace.workspaceId,
       accountId: account.id,
     });
     const creatorInfo = await fetchTikTokCreatorInfo(token.accessToken);
