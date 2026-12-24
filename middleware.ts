@@ -1,4 +1,10 @@
 import { NextResponse, type NextRequest } from 'next/server';
+import {
+  CLUTCH_SESSION_COOKIE,
+  openClutchSession,
+  sessionSecretFrom,
+} from './lib/auth';
+import { readAuthRuntimeValues } from './lib/auth-env';
 
 // Next 16.5.3 returns empty 200 responses from proxy.ts with `next start`.
 // Keep middleware.ts until the proxy path works in production builds.
@@ -18,6 +24,32 @@ async function safeEqual(left: string, right: string): Promise<boolean> {
   return difference === 0;
 }
 
+async function hasValidBasicAuth(
+  request: NextRequest,
+  expectedUser: string,
+  expectedPassword: string | undefined,
+): Promise<boolean> {
+  if (!expectedPassword) return false;
+  const match = /^Basic\s+(.+)$/i.exec(request.headers.get('authorization') ?? '');
+  if (!match) return false;
+
+  let decoded: string;
+  try {
+    const binary = atob(match[1]);
+    const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+    decoded = new TextDecoder().decode(bytes);
+  } catch {
+    return false;
+  }
+
+  const separator = decoded.indexOf(':');
+  if (separator < 0) return false;
+
+  const user = decoded.slice(0, separator);
+  const password = decoded.slice(separator + 1);
+  return (await safeEqual(user, expectedUser)) && (await safeEqual(password, expectedPassword));
+}
+
 function unauthorized(request: NextRequest): NextResponse {
   const isApi = request.nextUrl.pathname.startsWith('/api/');
   return new NextResponse(isApi ? JSON.stringify({ error: 'Authentication required.' }) : 'Authentication required.', {
@@ -26,9 +58,45 @@ function unauthorized(request: NextRequest): NextResponse {
       'WWW-Authenticate': 'Basic realm="Clutch", charset="UTF-8"',
       'Content-Type': isApi ? 'application/json' : 'text/plain; charset=utf-8',
       'Cache-Control': 'no-store',
-      Vary: 'Authorization',
+      Vary: 'Authorization, Cookie',
     },
   });
+}
+
+function loginRedirect(request: NextRequest): NextResponse {
+  const returnTo = `${request.nextUrl.pathname}${request.nextUrl.search}`;
+  const params = new URLSearchParams();
+  if (
+    returnTo &&
+    returnTo !== '/' &&
+    !returnTo.startsWith('/api/') &&
+    !returnTo.startsWith('/login')
+  ) {
+    params.set('returnTo', returnTo);
+  }
+  const query = params.toString();
+  const target = request.nextUrl.clone();
+  target.pathname = '/login';
+  target.search = query ? `?${query}` : '';
+  return new NextResponse(null, {
+    status: 302,
+    headers: {
+      Location: target.toString(),
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      Vary: 'Cookie',
+    },
+  });
+}
+
+function isPublicAuthPath(pathname: string): boolean {
+  return (
+    pathname === '/login' ||
+    pathname === '/api/auth/session' ||
+    pathname === '/api/auth/logout' ||
+    pathname === '/api/auth/twitch/start' ||
+    pathname === '/api/auth/twitch/callback'
+  );
 }
 
 function isRepeatAsset(pathname: string): boolean {
@@ -45,7 +113,7 @@ function passThrough(request: NextRequest): NextResponse {
 
 function allowed(request: NextRequest): NextResponse {
   const response = NextResponse.next();
-  response.headers.set('Vary', 'Authorization');
+  response.headers.set('Vary', 'Authorization, Cookie');
   response.headers.set(
     'Cache-Control',
     isRepeatAsset(request.nextUrl.pathname)
@@ -56,36 +124,41 @@ function allowed(request: NextRequest): NextResponse {
 }
 
 export async function middleware(request: NextRequest): Promise<NextResponse> {
-  if (request.nextUrl.pathname === '/api/health') return NextResponse.next();
+  const pathname = request.nextUrl.pathname;
+  if (pathname === '/api/health') return NextResponse.next();
 
-  const expectedPassword = process.env.CLUTCH_ACCESS_PASSWORD;
-  const requireAuth = process.env.CLUTCH_REQUIRE_AUTH === '1' || process.env.CLUTCH_REQUIRE_AUTH === 'true';
+  const settings = readAuthRuntimeValues();
+  const expectedPassword = settings.CLUTCH_ACCESS_PASSWORD;
+  const requireAuth =
+    settings.CLUTCH_REQUIRE_AUTH === '1' || settings.CLUTCH_REQUIRE_AUTH === 'true';
+  const expectedUser = settings.CLUTCH_ACCESS_USER?.trim() || 'clutch';
+  const clientId = settings.TWITCH_LOGIN_CLIENT_ID?.trim();
+  const clientSecret = settings.TWITCH_LOGIN_CLIENT_SECRET?.trim();
+  const sessionSecret = sessionSecretFrom({
+    CLUTCH_SESSION_SECRET: settings.CLUTCH_SESSION_SECRET,
+    CLUTCH_ACCESS_PASSWORD: expectedPassword,
+    TWITCH_LOGIN_CLIENT_SECRET: clientSecret,
+  });
+  const twitchLoginEnabled = Boolean(clientId && clientSecret && sessionSecret);
+
+  if (twitchLoginEnabled && sessionSecret) {
+    if (isPublicAuthPath(pathname)) return allowed(request);
+    if (await hasValidBasicAuth(request, expectedUser, expectedPassword)) return allowed(request);
+    const session = await openClutchSession(
+      request.cookies.get(CLUTCH_SESSION_COOKIE)?.value,
+      sessionSecret,
+    );
+    if (session) return allowed(request);
+    if (pathname.startsWith('/api/')) return unauthorized(request);
+    if (request.method === 'GET' || request.method === 'HEAD') return loginRedirect(request);
+    return unauthorized(request);
+  }
+
   if (!expectedPassword) {
     return requireAuth ? unauthorized(request) : passThrough(request);
   }
-
-  const expectedUser = process.env.CLUTCH_ACCESS_USER?.trim() || 'clutch';
-  const match = /^Basic\s+(.+)$/i.exec(request.headers.get('authorization') ?? '');
-  if (!match) return unauthorized(request);
-
-  let decoded: string;
-  try {
-    const binary = atob(match[1]);
-    const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-    decoded = new TextDecoder().decode(bytes);
-  } catch {
-    return unauthorized(request);
-  }
-
-  const separator = decoded.indexOf(':');
-  if (separator < 0) return unauthorized(request);
-
-  const user = decoded.slice(0, separator);
-  const password = decoded.slice(separator + 1);
-  if (!(await safeEqual(user, expectedUser)) || !(await safeEqual(password, expectedPassword))) {
-    return unauthorized(request);
-  }
-  return allowed(request);
+  if (await hasValidBasicAuth(request, expectedUser, expectedPassword)) return allowed(request);
+  return unauthorized(request);
 }
 
 export const config = {
