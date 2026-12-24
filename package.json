@@ -13,6 +13,7 @@
     "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test --test-reporter=spec scripts/test-frame-exports.mjs scripts/test-highlights.mjs scripts/test-vod-import.mjs scripts/test-title-header.mjs scripts/test-publish.mjs scripts/test-publish-routes.mjs",
     "test:publish:browser": "node scripts/test-publish-browser.mjs",
     "test:publish:recorder": "node scripts/test-publish-recorder-browser.mjs",
+    "test:saved-vod:browser": "node scripts/test-saved-vod-browser.mjs",
     "demo": "node scripts/make-demo.mjs",
     "smoke:hosted": "node scripts/hosted-smoke.mjs",
     "smoke:publish:preflight": "node scripts/publish-preflight.mjs",
