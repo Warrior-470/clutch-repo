@@ -1,12 +1,11 @@
 'use client';
 
+import { MAX_HOSTED_VOD_BYTES, getUploadExtension, mimeForExtension } from '@/lib/upload';
 import {
-  MAX_DIRECT_VOD_MB,
-  MAX_HOSTED_VOD_BYTES,
-  MAX_HOSTED_VOD_MB,
-  getUploadExtension,
-  mimeForExtension,
-} from '@/lib/upload';
+  DIRECT_VOD_TOO_LARGE_ERROR,
+  VOD_SEGMENT_TOO_LARGE_ERROR,
+  VOD_TOO_LARGE_ERROR,
+} from '@/lib/vod-copy';
 import {
   fitVodRange,
   MAX_VOD_SECONDS,
@@ -39,7 +38,6 @@ interface VodPlaylistEntry {
 const SEGMENT_BATCH_SIZE = 4;
 const TOO_LONG_MESSAGE =
   'That VOD is longer than 60 minutes. Choose a start time and a length of 60 minutes or less.';
-const TOO_LARGE_MESSAGE = `This VOD is larger than the ${MAX_HOSTED_VOD_MB} MB hosted preview limit. Use a shorter range, a shorter VOD, a direct video link of ${MAX_DIRECT_VOD_MB} MB or less, or run Clutch locally.`;
 
 function abortError(): DOMException {
   return new DOMException('The request was cancelled.', 'AbortError');
@@ -261,7 +259,7 @@ async function fetchSegmentBatch(
   if (!response.ok) {
     const message = await responseError(response, 'Could not download part of this VOD.');
     if (response.status === 413) {
-      throw new Error(`This VOD is larger than the ${MAX_HOSTED_VOD_MB} MB hosted preview limit.`);
+      throw new Error(VOD_SEGMENT_TOO_LARGE_ERROR);
     }
     throw new Error(message);
   }
@@ -381,7 +379,7 @@ async function downloadHlsVod(
   if (selectedVariant && selectedVariant.bandwidth > 0 && estimateDuration > 0) {
     const minBytes = (selectedVariant.bandwidth / 8) * estimateDuration * 1.2;
     if (minBytes > MAX_HOSTED_VOD_BYTES * 1.35) {
-      throw new Error(TOO_LARGE_MESSAGE);
+      throw new Error(VOD_TOO_LARGE_ERROR);
     }
   }
 
@@ -400,7 +398,7 @@ async function downloadHlsVod(
       const part = frames[j];
       if (!part) throw new Error('Part of this VOD could not be downloaded. Try again.');
       totalBytes += part.byteLength;
-      if (totalBytes > MAX_HOSTED_VOD_BYTES) throw new Error(TOO_LARGE_MESSAGE);
+      if (totalBytes > MAX_HOSTED_VOD_BYTES) throw new Error(VOD_TOO_LARGE_ERROR);
       parts.push(part);
       doneDuration += batch[j].duration;
     }
@@ -458,7 +456,7 @@ async function downloadHlsVod(
     throw new Error('Could not assemble this VOD into a playable video. Try another VOD link.');
   }
   parts.length = 0;
-  if (blob.size > MAX_HOSTED_VOD_BYTES) throw new Error(TOO_LARGE_MESSAGE);
+  if (blob.size > MAX_HOSTED_VOD_BYTES) throw new Error(VOD_TOO_LARGE_ERROR);
   onProgress(1);
   return { blob, analysis };
 }
@@ -483,15 +481,13 @@ async function downloadDirectVod(
   if (!response.ok) {
     const message = await responseError(response, 'Could not download this VOD link.');
     if (response.status === 413) {
-      throw new Error(
-        `This direct video link is larger than the ${MAX_DIRECT_VOD_MB} MB limit for direct links in the hosted preview. Use a Twitch VOD or HLS link, or run Clutch locally.`,
-      );
+      throw new Error(DIRECT_VOD_TOO_LARGE_ERROR);
     }
     throw new Error(message);
   }
   const blob = await response.blob();
   if (blob.size === 0) throw new Error('The VOD link returned an empty file.');
-  if (blob.size > MAX_HOSTED_VOD_BYTES) throw new Error(TOO_LARGE_MESSAGE);
+  if (blob.size > MAX_HOSTED_VOD_BYTES) throw new Error(VOD_TOO_LARGE_ERROR);
   const contentType = (response.headers.get('content-type') || '').split(';')[0].trim();
   const fallbackExt = getUploadExtension(resolved.fileName || '') || 'mp4';
   const type = contentType.startsWith('video/') ? contentType : mimeForExtension(fallbackExt);

@@ -14,12 +14,15 @@ import { formatBytes, formatSeconds, formatTime } from '@/lib/captions';
 import { formatLiveWindow, LIVE_WINDOW_OPTIONS } from '@/lib/live';
 import {
   MAX_BROWSER_UPLOAD_MB,
-  MAX_DIRECT_VOD_MB,
-  MAX_HOSTED_VOD_MB,
-  MAX_UPLOAD_MB,
   UPLOAD_FORMAT_ERROR,
   UPLOAD_LIMIT_HINT,
 } from '@/lib/upload';
+import {
+  VOD_HOSTED_LIMIT_HINT,
+  VOD_LINK_HELP,
+  VOD_RANGE_HELP,
+  VOD_SERVER_LIMIT_HINT,
+} from '@/lib/vod-copy';
 import { normalizeVodRange, type VodRange } from '@/lib/vod';
 import { ASPECT_RATIOS, DEFAULT_ASPECT_RATIO } from '@/lib/frames';
 import type { ExportUiState, UploadUiState } from '@/lib/client/ui-state';
@@ -160,8 +163,8 @@ export function UploadModal({ state, onClose, onRetry }: UploadModalProps) {
   const indeterminate = uploading && vod && state.progress <= 0;
   const limitHint = vod
     ? local
-      ? `Twitch VOD · HLS up to ${MAX_HOSTED_VOD_MB} MB · direct video up to ${MAX_DIRECT_VOD_MB} MB`
-      : `Twitch VOD · direct links · up to ${MAX_UPLOAD_MB} MB`
+      ? VOD_HOSTED_LIMIT_HINT
+      : VOD_SERVER_LIMIT_HINT
     : local
       ? `MP4 · MOV · M4V · WebM · MKV · up to ${MAX_BROWSER_UPLOAD_MB} MB`
       : UPLOAD_LIMIT_HINT;
@@ -602,11 +605,7 @@ export function VodModal({ open, initialDraft, onCheck, onClose }: VodModalProps
             onChange={(event) => setUrl(event.target.value)}
             placeholder="https://www.twitch.tv/videos/123456789 or https://example.com/vod.mp4"
           />
-          <p className="live-help">
-            Twitch VOD links and HLS (.m3u8) links can be up to {MAX_HOSTED_VOD_MB} MB. Direct MP4,
-            MOV, M4V, WebM, or MKV links must be {MAX_DIRECT_VOD_MB} MB or less. The hosted preview
-            keeps imports in this browser.
-          </p>
+          <p className="live-help">{VOD_LINK_HELP}</p>
         </div>
 
         <div className="vod-range-fields">
@@ -654,11 +653,7 @@ export function VodModal({ open, initialDraft, onCheck, onClose }: VodModalProps
           </div>
         </div>
         <p className="live-help" id="vod-range-help">
-          Pick part of a long VOD with a start time and a length. Use h:mm:ss, mm:ss, or seconds.
-          Leave both blank to use the whole VOD. Twitch VOD and HLS parts can be up to 60 minutes and{' '}
-          {MAX_HOSTED_VOD_MB} MB. Direct video links must be {MAX_DIRECT_VOD_MB} MB or less. Enter
-          both for a VOD longer than 60 minutes. Start and end times snap to the nearest video
-          segment.
+          {VOD_RANGE_HELP}
         </p>
         {fieldError && (
           <p className="live-error" role="alert">
