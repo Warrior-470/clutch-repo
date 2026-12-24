@@ -6,6 +6,8 @@ export const MAX_BROWSER_UPLOAD_BYTES = MAX_BROWSER_UPLOAD_MB * 1024 * 1024;
 /** VOD links are analyzed in small chunks, so they can use the full server cap. */
 export const MAX_HOSTED_VOD_MB = 500;
 export const MAX_HOSTED_VOD_BYTES = MAX_HOSTED_VOD_MB * 1024 * 1024;
+/** The hosted relay fetches a direct video link in one response, so it caps it at 40 MB. */
+export const MAX_DIRECT_VOD_MB = 40;
 
 export const UPLOAD_EXTENSIONS = ['mp4', 'mov', 'm4v', 'webm', 'mkv'] as const;
 

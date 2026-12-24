@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  MAX_DIRECT_VOD_MB,
   MAX_HOSTED_VOD_BYTES,
   MAX_HOSTED_VOD_MB,
   getUploadExtension,
@@ -38,7 +39,7 @@ interface VodPlaylistEntry {
 const SEGMENT_BATCH_SIZE = 4;
 const TOO_LONG_MESSAGE =
   'That VOD is longer than 60 minutes. Choose a start time and a length of 60 minutes or less.';
-const TOO_LARGE_MESSAGE = `This VOD is larger than the ${MAX_HOSTED_VOD_MB} MB hosted preview limit. Use a shorter range, a shorter VOD, a direct link under 40 MB, or run Clutch locally.`;
+const TOO_LARGE_MESSAGE = `This VOD is larger than the ${MAX_HOSTED_VOD_MB} MB hosted preview limit. Use a shorter range, a shorter VOD, a direct video link of ${MAX_DIRECT_VOD_MB} MB or less, or run Clutch locally.`;
 
 function abortError(): DOMException {
   return new DOMException('The request was cancelled.', 'AbortError');
@@ -483,7 +484,7 @@ async function downloadDirectVod(
     const message = await responseError(response, 'Could not download this VOD link.');
     if (response.status === 413) {
       throw new Error(
-        'This direct link is larger than the hosted preview can fetch in one piece (40 MB). Use a Twitch VOD link, a shorter direct video, or run Clutch locally.',
+        `This direct video link is larger than the ${MAX_DIRECT_VOD_MB} MB limit for direct links in the hosted preview. Use a Twitch VOD or HLS link, or run Clutch locally.`,
       );
     }
     throw new Error(message);
