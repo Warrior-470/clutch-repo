@@ -7,6 +7,7 @@ import {
   type PublishHistoryState,
   type PublishPost,
   type PublishPostDetails,
+  type PublishPrivacyOption,
   type PublishProviderId,
   type PublishProviderInfo,
   type PublishRecoverableClip,
@@ -78,6 +79,34 @@ export async function fetchPublishAccounts(signal?: AbortSignal): Promise<Publis
   }
   const payload = await response.json().catch(() => null);
   return parseAccounts(payload);
+}
+
+export async function fetchPublishPrivacyOptions(
+  accountId: string,
+  signal?: AbortSignal,
+): Promise<PublishPrivacyOption[]> {
+  const response = await fetch(
+    `/api/publish/accounts/${encodeURIComponent(accountId)}/privacy-options`,
+    { cache: 'no-store', signal },
+  );
+  if (!response.ok) {
+    throw new Error(
+      await responseError(response, 'Could not load privacy options for that account. Try again.'),
+    );
+  }
+  const payload = (await response.json().catch(() => null)) as {
+    privacyOptions?: unknown;
+  } | null;
+  if (!payload || !Array.isArray(payload.privacyOptions)) return [];
+  const options: PublishPrivacyOption[] = [];
+  for (const raw of payload.privacyOptions) {
+    if (!raw || typeof raw !== 'object') continue;
+    const record = raw as Record<string, unknown>;
+    if (!isPublishPostPrivacy(record.value) || typeof record.label !== 'string') continue;
+    if (options.some((option) => option.value === record.value)) continue;
+    options.push({ value: record.value, label: record.label });
+  }
+  return options;
 }
 
 export async function disconnectPublishAccount(accountId: string): Promise<void> {

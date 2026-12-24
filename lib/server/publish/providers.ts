@@ -1,8 +1,10 @@
 import {
   cleanPublishCaption,
   cleanPublishDescription,
+  getPublishPrivacyOptions,
   getPublishProviderLabel,
   type PublishPostPrivacy,
+  type PublishPrivacyOption,
   type PublishProviderId,
 } from '@/lib/publish';
 
@@ -1216,18 +1218,18 @@ export interface UploadTikTokVideoInput {
   sleep?: PublishPollSleep;
 }
 
-export async function uploadTikTokVideo({
-  accessToken,
-  title,
-  privacy = 'private',
-  mimeType,
-  sizeBytes,
-  durationSeconds,
-  body,
-  username,
-  fetcher = fetch,
-  sleep = defaultPublishPollSleep,
-}: UploadTikTokVideoInput): Promise<PublishUploadResult> {
+export interface TikTokCreatorInfo {
+  privacyLevelOptions: string[];
+  maxVideoPostDurationSec: number | null;
+  commentDisabled: boolean;
+  duetDisabled: boolean;
+  stitchDisabled: boolean;
+}
+
+export async function fetchTikTokCreatorInfo(
+  accessToken: string,
+  fetcher: typeof fetch = fetch,
+): Promise<TikTokCreatorInfo> {
   let creatorResponse: Response;
   try {
     creatorResponse = await fetcher(TIKTOK_CREATOR_INFO_URL, {
@@ -1262,18 +1264,58 @@ export async function uploadTikTokVideo({
   if (!creatorPayload) {
     throw new PublishUploadError('TikTok did not return the account settings. Try again.', 502);
   }
-  const privacyOptions = Array.isArray(creatorPayload.privacy_level_options)
-    ? creatorPayload.privacy_level_options.filter((value): value is string => typeof value === 'string')
+  const privacyLevelOptions = Array.isArray(creatorPayload.privacy_level_options)
+    ? creatorPayload.privacy_level_options
+        .filter((value): value is string => typeof value === 'string')
+        .map((value) => value.trim())
+        .filter(Boolean)
     : [];
-  const privacyLevel = privacy === 'public' ? 'PUBLIC_TO_EVERYONE' : 'SELF_ONLY';
-  if (!privacyOptions.includes(privacyLevel)) {
+  const maxDuration = Number(creatorPayload.max_video_post_duration_sec);
+  return {
+    privacyLevelOptions: [...new Set(privacyLevelOptions)],
+    maxVideoPostDurationSec:
+      Number.isFinite(maxDuration) && maxDuration > 0 ? maxDuration : null,
+    commentDisabled: creatorPayload.comment_disabled === true,
+    duetDisabled: creatorPayload.duet_disabled === true,
+    stitchDisabled: creatorPayload.stitch_disabled === true,
+  };
+}
+
+function tiktokPrivacyLevel(privacy: PublishPostPrivacy | null | undefined): string {
+  return privacy === 'public' ? 'PUBLIC_TO_EVERYONE' : 'SELF_ONLY';
+}
+
+/** Maps TikTok creator info levels to the privacy choices Clutch can post. */
+export function mapTikTokPrivacyOptions(
+  privacyLevelOptions: readonly string[],
+): PublishPrivacyOption[] {
+  return getPublishPrivacyOptions('tiktok').filter((option) =>
+    privacyLevelOptions.includes(tiktokPrivacyLevel(option.value)),
+  );
+}
+
+export async function uploadTikTokVideo({
+  accessToken,
+  title,
+  privacy = 'private',
+  mimeType,
+  sizeBytes,
+  durationSeconds,
+  body,
+  username,
+  fetcher = fetch,
+  sleep = defaultPublishPollSleep,
+}: UploadTikTokVideoInput): Promise<PublishUploadResult> {
+  const creatorInfo = await fetchTikTokCreatorInfo(accessToken, fetcher);
+  const privacyLevel = tiktokPrivacyLevel(privacy);
+  if (!creatorInfo.privacyLevelOptions.includes(privacyLevel)) {
     throw new PublishUploadError(
       `TikTok does not allow ${privacy === 'public' ? 'public' : 'private'} posts for this account. Choose another privacy setting.`,
       400,
     );
   }
-  const maxDuration = Number(creatorPayload.max_video_post_duration_sec);
-  if (!Number.isFinite(maxDuration) || maxDuration <= 0) {
+  const maxDuration = creatorInfo.maxVideoPostDurationSec;
+  if (maxDuration === null) {
     throw new PublishUploadError('TikTok did not return the account video limit. Try again.', 502);
   }
   if (
@@ -1286,9 +1328,8 @@ export async function uploadTikTokVideo({
       400,
     );
   }
-  const disableComment = creatorPayload.comment_disabled === true;
-  const disableDuet = creatorPayload.duet_disabled === true;
-  const disableStitch = creatorPayload.stitch_disabled === true;
+  const { commentDisabled: disableComment, duetDisabled: disableDuet, stitchDisabled: disableStitch } =
+    creatorInfo;
   const singleChunk = sizeBytes <= 64 * 1024 * 1024;
   const chunkSize =
     singleChunk ? Math.max(1, sizeBytes) : 10 * 1024 * 1024;

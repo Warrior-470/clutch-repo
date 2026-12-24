@@ -50,6 +50,7 @@ const {
   getConfiguredPublishProviders,
   hasPublishProviderScopes,
   hasYouTubeScopes,
+  mapTikTokPrivacyOptions,
   PublishUploadError,
   refreshPublishProviderToken,
   uploadInstagramReel,
@@ -875,6 +876,31 @@ test('TikTok creator info blocks disallowed privacy and too-long clips before in
   assert.equal(restricted.lastInitBody.post_info.disable_comment, true);
   assert.equal(restricted.lastInitBody.post_info.disable_duet, true);
   assert.equal(restricted.lastInitBody.post_info.disable_stitch, false);
+});
+
+test('TikTok creator privacy options map only to supported choices', () => {
+  assert.deepEqual(
+    mapTikTokPrivacyOptions([
+      'PUBLIC_TO_EVERYONE',
+      'SELF_ONLY',
+      'MUTUAL_FOLLOW_FRIENDS',
+      'FOLLOWER_OF_CREATOR',
+    ]),
+    [
+      { value: 'private', label: 'Private (default)' },
+      { value: 'public', label: 'Public' },
+    ],
+  );
+  assert.deepEqual(mapTikTokPrivacyOptions(['PUBLIC_TO_EVERYONE']), [
+    { value: 'public', label: 'Public' },
+  ]);
+  assert.deepEqual(mapTikTokPrivacyOptions(['SELF_ONLY']), [
+    { value: 'private', label: 'Private (default)' },
+  ]);
+  assert.deepEqual(
+    mapTikTokPrivacyOptions(['MUTUAL_FOLLOW_FRIENDS', 'FOLLOWER_OF_CREATOR']),
+    [],
+  );
 });
 
 test('TikTok uploads over 64 MB use floor chunk count and put the rest in the last chunk', async () => {

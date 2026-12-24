@@ -14,6 +14,7 @@ import {
   type PublishPost,
   type PublishPostDetails,
   type PublishPostPrivacy,
+  type PublishPrivacyOption,
   type PublishProviderId,
   type PublishRecoverableClip,
   type PublishStatus,
@@ -23,6 +24,7 @@ import {
   PostPublishedClipError,
   disconnectPublishAccount,
   fetchPublishAccounts,
+  fetchPublishPrivacyOptions,
   fetchPublishStatus,
   fetchRecoverableClips,
   postPublishedClip,
@@ -45,6 +47,31 @@ interface PublishPanelProps {
 interface PublishNotice {
   text: string;
   post?: PublishPost;
+}
+
+interface TikTokPrivacyState {
+  status: 'loading' | 'ready' | 'error';
+  options: PublishPrivacyOption[];
+  message: string | null;
+}
+
+function tiktokPrivacyMessage(
+  provider: PublishProviderId,
+  state: TikTokPrivacyState | undefined,
+  privacy: PublishPostPrivacy | null,
+): string | null {
+  if (provider !== 'tiktok') return null;
+  if (!state || state.status === 'loading') return 'Checking TikTok privacy options…';
+  if (state.status === 'error') {
+    return state.message ?? 'Could not load TikTok privacy options. Try again.';
+  }
+  if (state.options.length === 0) {
+    return 'TikTok does not offer a privacy level that Clutch supports for this account.';
+  }
+  if (!privacy || !state.options.some((option) => option.value === privacy)) {
+    return 'Choose a TikTok privacy level that this account allows.';
+  }
+  return null;
 }
 
 function friendlyError(error: unknown, fallback: string): string {
@@ -110,6 +137,7 @@ export function PublishPanel({
   const [posted, setPosted] = useState<PublishPost[]>([]);
   const [selectedTargets, setSelectedTargets] = useState<string[]>([]);
   const [targetDetails, setTargetDetails] = useState<Record<string, PublishPostDetails>>({});
+  const [tiktokPrivacy, setTiktokPrivacy] = useState<Record<string, TikTokPrivacyState>>({});
   const [recovery, setRecovery] = useState<PublishRecovery | null>(null);
   const [recovering, setRecovering] = useState(false);
   const [recoverableClips, setRecoverableClips] = useState<PublishRecoverableClip[]>([]);
@@ -141,6 +169,75 @@ export function PublishPanel({
     );
     return next;
   }, []);
+
+  const selectedTikTokTargetKey = accounts
+    .filter(
+      (account) =>
+        account.provider === 'tiktok' &&
+        selectedTargets.includes(account.id) &&
+        !posted.some((post) => post.accountId === account.id),
+    )
+    .map((account) => account.id)
+    .sort()
+    .join(',');
+
+  useEffect(() => {
+    if (!selectedTikTokTargetKey) return;
+    const controller = new AbortController();
+    let active = true;
+    const accountIds = selectedTikTokTargetKey.split(',');
+    setTiktokPrivacy((previous) => {
+      const next = { ...previous };
+      for (const accountId of accountIds) {
+        next[accountId] = { status: 'loading', options: [], message: null };
+      }
+      return next;
+    });
+    const loadOptions = async () => {
+      for (const accountId of accountIds) {
+        try {
+          const options = await fetchPublishPrivacyOptions(accountId, controller.signal);
+          if (!active) return;
+          setTiktokPrivacy((previous) => ({
+            ...previous,
+            [accountId]: { status: 'ready', options, message: null },
+          }));
+          setTargetDetails((previous) => {
+            const base =
+              previous[accountId] ??
+              getDefaultPublishPostDetails('tiktok', uploaded?.title ?? title);
+            if (
+              options.some((option) => option.value === base.privacy) ||
+              options.length === 0
+            ) {
+              return previous;
+            }
+            return { ...previous, [accountId]: { ...base, privacy: options[0].value } };
+          });
+        } catch (loadError) {
+          if (!active || (loadError instanceof DOMException && loadError.name === 'AbortError')) {
+            return;
+          }
+          setTiktokPrivacy((previous) => ({
+            ...previous,
+            [accountId]: {
+              status: 'error',
+              options: [],
+              message: friendlyError(
+                loadError,
+                'Could not load TikTok privacy options. Try again.',
+              ),
+            },
+          }));
+        }
+      }
+    };
+    void loadOptions();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [selectedTikTokTargetKey, uploaded?.title, title]);
 
   useEffect(() => {
     let cancelled = false;
@@ -503,6 +600,11 @@ export function PublishPanel({
   const hasBlockingFit = postableTargets.some((target) =>
     target.issues.some((issue) => issue.blocking),
   );
+  const hasBlockingTikTokPrivacy = postableTargets.some(
+    ({ account, details }) =>
+      tiktokPrivacyMessage(account.provider, tiktokPrivacy[account.id], details.privacy) !==
+      null,
+  );
   const postTargetLabel =
     postableTargetAccounts.length === 0
       ? 'Choose a target'
@@ -663,7 +765,19 @@ export function PublishPanel({
                   <div className="publish-target-details">
                     {postableTargets.map(({ account, details, issues }) => {
                       const label = providerLabels.get(account.provider) ?? account.provider;
-                      const privacyOptions = getPublishPrivacyOptions(account.provider);
+                      const tiktokState =
+                        account.provider === 'tiktok' ? tiktokPrivacy[account.id] : undefined;
+                      const privacyOptions =
+                        account.provider === 'tiktok'
+                          ? tiktokState?.status === 'ready'
+                            ? tiktokState.options
+                            : []
+                          : getPublishPrivacyOptions(account.provider);
+                      const privacyMessage = tiktokPrivacyMessage(
+                        account.provider,
+                        tiktokState,
+                        details.privacy,
+                      );
                       const captionLimit = PUBLISH_CAPTION_MAX_LENGTH[account.provider];
                       const captionLabel =
                         account.provider === 'youtube'
@@ -716,7 +830,7 @@ export function PublishPanel({
                               />
                             </label>
                           )}
-                          {privacyOptions.length > 0 ? (
+                          {privacyOptions.length > 0 && privacyMessage === null ? (
                             <label className="publish-field">
                               <span>Privacy</span>
                               <select
@@ -737,7 +851,7 @@ export function PublishPanel({
                             </label>
                           ) : (
                             <p className="publish-field-note">
-                              Uses the account privacy setting.
+                              {privacyMessage ?? 'Uses the account privacy setting.'}
                             </p>
                           )}
                           {issues.length > 0 && (
@@ -763,7 +877,10 @@ export function PublishPanel({
                     className="btn btn-primary publish-upload-btn"
                     onClick={() => void postToAccounts()}
                     disabled={
-                      posting || postableTargetAccounts.length === 0 || hasBlockingFit
+                      posting ||
+                      postableTargetAccounts.length === 0 ||
+                      hasBlockingFit ||
+                      hasBlockingTikTokPrivacy
                     }
                   >
                     {posting ? (
@@ -776,7 +893,9 @@ export function PublishPanel({
                   <span className="publish-hint">
                     {hasBlockingFit
                       ? 'Fix the clip fit issues before posting.'
-                      : 'Uploads the hosted clip to each selected account.'}
+                      : hasBlockingTikTokPrivacy
+                        ? 'Check the TikTok privacy options before posting.'
+                        : 'Uploads the hosted clip to each selected account.'}
                   </span>
                 </div>
                 <div className="publish-actions-row">

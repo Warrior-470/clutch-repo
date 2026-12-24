@@ -179,6 +179,13 @@ try {
   await page.route(isPath('/api/publish/accounts'), (route) =>
     json(route, { accounts }),
   );
+  await page.route(/^.*\/api\/publish\/accounts\/[^/]+\/privacy-options$/, (route) => {
+    const accountId = new URL(route.request().url()).pathname.split('/')[4];
+    return json(route, {
+      privacyOptions:
+        accountId === tiktokId ? [{ value: 'public', label: 'Public' }] : [],
+    });
+  });
   await page.route(isPath('/api/publish/clips/recoverable'), (route) =>
     json(route, { clips: [] }),
   );
@@ -213,7 +220,12 @@ try {
       await json(route, { error: 'Unknown test account.' }, 404);
       return;
     }
-    posts.push({ clipId: requestedClipId, accountId, provider: account.provider });
+    posts.push({
+      clipId: requestedClipId,
+      accountId,
+      provider: account.provider,
+      details: route.request().postDataJSON(),
+    });
     const videoId = account.provider === 'youtube' ? 'YT_TARGET_1' : '7150000000000000001';
     const videoUrl =
       account.provider === 'youtube'
@@ -269,6 +281,15 @@ try {
 
   await tiktokButton.click();
   await section.getByText('TikTok post details', { exact: false }).waitFor({ timeout: 5_000 });
+  const tiktokPrivacy = section.locator('.publish-target-card .publish-select').first();
+  await tiktokPrivacy.waitFor({ timeout: 5_000 });
+  if ((await tiktokPrivacy.inputValue()) !== 'public') {
+    throw new Error('TikTok privacy did not follow the creator-info choices.');
+  }
+  const tiktokPrivacyLabels = await tiktokPrivacy.locator('option').allTextContents();
+  if (tiktokPrivacyLabels.length !== 1 || tiktokPrivacyLabels[0].trim() !== 'Public') {
+    throw new Error(`Unexpected TikTok privacy choices: ${tiktokPrivacyLabels.join(', ')}`);
+  }
   await section.getByRole('button', { name: /Post to TikTok/i }).click();
   await section.locator('.publish-post-link', { hasText: 'TikTok' }).waitFor({ timeout: 10_000 });
   await page.waitForFunction(
@@ -280,6 +301,9 @@ try {
   if (posts.length !== 2) throw new Error(`Expected 2 posts after cross-posting, got ${posts.length}.`);
   if (posts[1].accountId !== tiktokId || posts[1].clipId !== clipId) {
     throw new Error('The cross-post did not use the same clip and TikTok account.');
+  }
+  if (posts[1].details?.privacy !== 'public') {
+    throw new Error('The TikTok post did not use the creator-info privacy choice.');
   }
   if ((await section.locator('.publish-error').count()) > 0) {
     throw new Error('Publish showed an error after the cross-post.');

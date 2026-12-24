@@ -54,6 +54,9 @@ const { GET: oauthCallback } = await import(
   '../app/api/publish/oauth/[provider]/callback/route.ts'
 );
 const { GET: listAccounts } = await import('../app/api/publish/accounts/route.ts');
+const { GET: listPrivacyOptions } = await import(
+  '../app/api/publish/accounts/[id]/privacy-options/route.ts'
+);
 const { POST: uploadClip } = await import('../app/api/publish/clips/route.ts');
 const { POST: postClipRoute } = await import(
   '../app/api/publish/clips/[id]/post/route.ts'
@@ -378,6 +381,57 @@ test('accounts endpoint never returns token ciphertext', async () => {
     'id',
     'provider',
   ]);
+});
+
+test('account privacy options endpoint returns TikTok creator-info choices', async () => {
+  const db = createFakeDb();
+  const accountId = '666e4567-e89b-42d3-a456-426614174000';
+  await seedConnectedAccount(db, {
+    id: accountId,
+    provider: 'tiktok',
+    providerAccountId: 'tt_open_1',
+    displayName: 'TT User',
+    handle: '@creator',
+    accessToken: 'tt-access',
+    refreshToken: 'tt-refresh',
+    scopes: ['user.info.basic', 'user.info.profile', 'video.publish'],
+  });
+  setHostedEnv(db);
+  const calls = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === 'https://open.tiktokapis.com/v2/post/publish/creator_info/query/') {
+      calls.push({ method: init.method, authorization: new Headers(init.headers).get('authorization') });
+      return Response.json({
+        data: {
+          privacy_level_options: ['PUBLIC_TO_EVERYONE', 'MUTUAL_FOLLOW_FRIENDS'],
+          max_video_post_duration_sec: 300,
+        },
+        error: { code: 'ok', message: '' },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  const response = await runPrivacyOptions(accountId);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('cache-control') ?? '', /no-store/i);
+  assert.deepEqual(await response.json(), {
+    privacyOptions: [{ value: 'public', label: 'Public' }],
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].authorization, 'Bearer tt-access');
+});
+
+test('account privacy options endpoint rejects invalid and missing accounts', async () => {
+  const db = createFakeDb();
+  setHostedEnv(db);
+
+  const invalid = await runPrivacyOptions('not-an-id');
+  assert.equal(invalid.status, 400);
+  const missing = await runPrivacyOptions('123e4567-e89b-42d3-a456-426614174999');
+  assert.equal(missing.status, 404);
 });
 
 function makeClipBytes(size, fill = 0) {
@@ -846,6 +900,15 @@ function runPost(clipId, accountId, details) {
   return postClipRoute(makePostRequest(clipId, accountId, details), {
     params: Promise.resolve({ id: clipId }),
   });
+}
+
+function runPrivacyOptions(accountId) {
+  return listPrivacyOptions(
+    new NextRequest(
+      `https://clutch.example/api/publish/accounts/${accountId}/privacy-options`,
+    ),
+    { params: Promise.resolve({ id: accountId }) },
+  );
 }
 
 async function expectProcessingTimeout(clipId, accountId) {
