@@ -19,7 +19,7 @@ import {
   type PublishRecoverableClip,
   type PublishStatus,
 } from '@/lib/publish';
-import { getRuntimeMode } from '@/lib/client/api';
+import { getRuntimeMode, isAbortError } from '@/lib/client/api';
 import {
   PostPublishedClipError,
   disconnectPublishAccount,
@@ -132,12 +132,15 @@ export function PublishPanel({
   const [connecting, setConnecting] = useState(false);
   const [disconnectingId, setDisconnectingId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadFailed, setUploadFailed] = useState(false);
   const [uploaded, setUploaded] = useState<PublishClip | null>(null);
   const [posting, setPosting] = useState(false);
   const [posted, setPosted] = useState<PublishPost[]>([]);
   const [selectedTargets, setSelectedTargets] = useState<string[]>([]);
   const [targetDetails, setTargetDetails] = useState<Record<string, PublishPostDetails>>({});
   const [tiktokPrivacy, setTiktokPrivacy] = useState<Record<string, TikTokPrivacyState>>({});
+  const [tiktokPrivacyReload, setTiktokPrivacyReload] = useState(0);
   const [recovery, setRecovery] = useState<PublishRecovery | null>(null);
   const [recovering, setRecovering] = useState(false);
   const [recoverableClips, setRecoverableClips] = useState<PublishRecoverableClip[]>([]);
@@ -148,6 +151,7 @@ export function PublishPanel({
   const popupTimerRef = useRef<number | null>(null);
   const popupRef = useRef<Window | null>(null);
   const postingRef = useRef(false);
+  const uploadControllerRef = useRef<AbortController | null>(null);
 
   const stopPopupWatch = useCallback(() => {
     if (popupTimerRef.current !== null) {
@@ -157,7 +161,13 @@ export function PublishPanel({
     popupRef.current = null;
   }, []);
 
-  useEffect(() => () => stopPopupWatch(), [stopPopupWatch]);
+  useEffect(
+    () => () => {
+      stopPopupWatch();
+      uploadControllerRef.current?.abort();
+    },
+    [stopPopupWatch],
+  );
 
   const refreshAccounts = useCallback(async () => {
     const next = await fetchPublishAccounts();
@@ -206,13 +216,11 @@ export function PublishPanel({
             const base =
               previous[accountId] ??
               getDefaultPublishPostDetails('tiktok', uploaded?.title ?? title);
-            if (
-              options.some((option) => option.value === base.privacy) ||
-              options.length === 0
-            ) {
-              return previous;
-            }
-            return { ...previous, [accountId]: { ...base, privacy: options[0].value } };
+            const nextPrivacy = options.some((option) => option.value === base.privacy)
+              ? base.privacy
+              : (options.find((option) => option.value === 'private')?.value ?? null);
+            if (nextPrivacy === base.privacy) return previous;
+            return { ...previous, [accountId]: { ...base, privacy: nextPrivacy } };
           });
         } catch (loadError) {
           if (!active || (loadError instanceof DOMException && loadError.name === 'AbortError')) {
@@ -237,7 +245,7 @@ export function PublishPanel({
       active = false;
       controller.abort();
     };
-  }, [selectedTikTokTargetKey, uploaded?.title, title]);
+  }, [selectedTikTokTargetKey, uploaded?.title, title, tiktokPrivacyReload]);
 
   useEffect(() => {
     let cancelled = false;
@@ -365,13 +373,20 @@ export function PublishPanel({
   const upload = useCallback(async () => {
     const selected = accounts.find((account) => account.id === selectedAccountId) ?? accounts[0];
     if (!selected || uploading || uploaded) return;
+    const controller = new AbortController();
+    uploadControllerRef.current = controller;
     setUploading(true);
+    setUploadProgress(0);
+    setUploadFailed(false);
     setError(null);
     setNotice(null);
     try {
-      const response = await fetch(exportUrl);
+      const response = await fetch(exportUrl, { signal: controller.signal });
       if (!response.ok) throw new Error('The exported clip is no longer available. Export it again.');
       const blob = await response.blob();
+      if (controller.signal.aborted) {
+        throw new DOMException('The upload was cancelled.', 'AbortError');
+      }
       if (!blob.size) throw new Error('The exported clip is empty. Export it again.');
       const clip = await uploadPublishedClip({
         accountId: selected.id,
@@ -380,6 +395,10 @@ export function PublishPanel({
         blob,
         duration,
         aspectRatio,
+        signal: controller.signal,
+        onProgress: (progress) => {
+          if (uploadControllerRef.current === controller) setUploadProgress(progress);
+        },
       });
       setUploaded(clip);
       setSelectedTargets([clip.accountId]);
@@ -389,6 +408,11 @@ export function PublishPanel({
       setPosted([]);
       setRecovery(null);
     } catch (uploadError) {
+      if (controller.signal.aborted || isAbortError(uploadError)) {
+        setNotice({ text: 'Upload canceled.' });
+        return;
+      }
+      setUploadFailed(true);
       setError(
         friendlyError(
           uploadError,
@@ -396,9 +420,15 @@ export function PublishPanel({
         ),
       );
     } finally {
+      if (uploadControllerRef.current === controller) uploadControllerRef.current = null;
       setUploading(false);
+      setUploadProgress(0);
     }
   }, [accounts, selectedAccountId, uploading, uploaded, exportUrl, title, fileName, duration, aspectRatio]);
+
+  const cancelUpload = useCallback(() => {
+    uploadControllerRef.current?.abort();
+  }, []);
 
   const postToAccounts = useCallback(async () => {
     if (!uploaded || postingRef.current) return;
@@ -574,6 +604,7 @@ export function PublishPanel({
   if (!checked || !status?.enabled) return null;
 
   const providerLabels = new Map(status.providers.map((provider) => [provider.id, provider.label]));
+  const uploadPercent = Math.round(uploadProgress * 100);
   const selectedAccount =
     accounts.find((account) => account.id === selectedAccountId) ?? accounts[0] ?? null;
   const uploadedAccount = uploaded
@@ -700,7 +731,8 @@ export function PublishPanel({
               <>
                 <p className="publish-copy">
                   The clip is saved in Clutch hosting. Choose the connected accounts to post it
-                  to. YouTube and TikTok posts start as private.
+                  to. YouTube posts start as private. TikTok shows the privacy levels the account
+                  allows.
                 </p>
                 <div
                   className="publish-accounts"
@@ -778,6 +810,10 @@ export function PublishPanel({
                         tiktokState,
                         details.privacy,
                       );
+                      const hasValidPrivacy = Boolean(
+                        details.privacy &&
+                          privacyOptions.some((option) => option.value === details.privacy),
+                      );
                       const captionLimit = PUBLISH_CAPTION_MAX_LENGTH[account.provider];
                       const captionLabel =
                         account.provider === 'youtube'
@@ -830,29 +866,50 @@ export function PublishPanel({
                               />
                             </label>
                           )}
-                          {privacyOptions.length > 0 && privacyMessage === null ? (
-                            <label className="publish-field">
-                              <span>Privacy</span>
-                              <select
-                                className="publish-input publish-select"
-                                value={details.privacy ?? 'private'}
-                                onChange={(event) =>
-                                  updateTargetDetails(account, {
-                                    privacy: event.target.value as PublishPostPrivacy,
-                                  })
-                                }
-                              >
-                                {privacyOptions.map((option) => (
-                                  <option key={option.value} value={option.value}>
-                                    {option.label}
-                                  </option>
-                                ))}
-                              </select>
-                            </label>
+                          {privacyOptions.length > 0 ? (
+                            <>
+                              <label className="publish-field">
+                                <span>Privacy</span>
+                                <select
+                                  className="publish-input publish-select"
+                                  value={hasValidPrivacy ? (details.privacy ?? '') : ''}
+                                  onChange={(event) =>
+                                    updateTargetDetails(account, {
+                                      privacy: event.target.value as PublishPostPrivacy,
+                                    })
+                                  }
+                                >
+                                  {!hasValidPrivacy && (
+                                    <option value="" disabled>
+                                      Choose privacy
+                                    </option>
+                                  )}
+                                  {privacyOptions.map((option) => (
+                                    <option key={option.value} value={option.value}>
+                                      {option.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                              {privacyMessage && (
+                                <p className="publish-field-note">{privacyMessage}</p>
+                              )}
+                            </>
                           ) : (
-                            <p className="publish-field-note">
-                              {privacyMessage ?? 'Uses the account privacy setting.'}
-                            </p>
+                            <>
+                              <p className="publish-field-note">
+                                {privacyMessage ?? 'Uses the account privacy setting.'}
+                              </p>
+                              {tiktokState?.status === 'error' && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  onClick={() => setTiktokPrivacyReload((value) => value + 1)}
+                                >
+                                  Try again
+                                </button>
+                              )}
+                            </>
                           )}
                           {issues.length > 0 && (
                             <ul className="publish-fit-issues">
@@ -947,7 +1004,10 @@ export function PublishPanel({
                     <button
                       type="button"
                       className="publish-account-pick"
-                      onClick={() => setSelectedAccountId(account.id)}
+                      onClick={() => {
+                        if (account.id !== selectedAccountId) setUploadFailed(false);
+                        setSelectedAccountId(account.id);
+                      }}
                       aria-pressed={selected}
                       disabled={uploading || busy}
                     >
@@ -1006,14 +1066,54 @@ export function PublishPanel({
               ) : (
                 <Upload size={16} aria-hidden="true" />
               )}
-              <span>{uploading ? 'Uploading clip…' : 'Upload clip'}</span>
+              <span>
+                {uploading ? 'Uploading clip…' : uploadFailed ? 'Retry upload' : 'Upload clip'}
+              </span>
             </button>
+            {uploading && (
+              <button
+                type="button"
+                className="btn btn-ghost publish-upload-btn"
+                onClick={cancelUpload}
+              >
+                Cancel
+              </button>
+            )}
             <span className="publish-hint">
-              {selectedAccount
-                ? 'Saves the clip to Clutch hosting. You can cross-post it next.'
-                : 'Connect an account to upload.'}
+              {uploading
+                ? 'Keep this tab open. Cancel stops the upload.'
+                : uploadFailed
+                  ? 'The last upload failed. Retry upload or choose another account.'
+                  : selectedAccount
+                    ? 'Saves the clip to Clutch hosting. You can cross-post it next.'
+                    : 'Connect an account to upload.'}
             </span>
           </div>
+          {uploading && (
+            <div className="progress-block publish-upload-progress">
+              <div
+                className="progress-track"
+                role="progressbar"
+                aria-label="Clip upload progress"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={uploadPercent > 0 ? uploadPercent : undefined}
+              >
+                <span
+                  className={uploadPercent > 0 ? '' : 'is-indeterminate'}
+                  style={
+                    uploadPercent > 0 ? { width: `${Math.max(5, uploadPercent)}%` } : undefined
+                  }
+                />
+              </div>
+              <div className="progress-meta">
+                <span>
+                  {uploadPercent > 0 ? `Uploading clip ${uploadPercent}%` : 'Preparing clip…'}
+                </span>
+                <span>{selectedAccount ? `To ${selectedAccount.displayName}` : ''}</span>
+              </div>
+            </div>
+          )}
         </>
       )}
 

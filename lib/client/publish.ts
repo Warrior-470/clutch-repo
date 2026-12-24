@@ -130,9 +130,14 @@ export interface UploadPublishedClipInput {
   blob: Blob;
   duration?: number;
   aspectRatio?: AspectRatioId;
+  signal?: AbortSignal;
+  onProgress?: (progress: number) => void;
 }
 
-export async function uploadPublishedClip(input: UploadPublishedClipInput): Promise<PublishClip> {
+const PUBLISH_UPLOAD_TIMEOUT_MS = 300_000;
+
+/** Uploads the clip with progress events and cancellation support. */
+export function uploadPublishedClip(input: UploadPublishedClipInput): Promise<PublishClip> {
   const params = new URLSearchParams();
   params.set('accountId', input.accountId);
   params.set('title', input.title);
@@ -145,37 +150,76 @@ export async function uploadPublishedClip(input: UploadPublishedClipInput): Prom
   const blobType = input.blob.type.split(';')[0].trim().toLowerCase();
   const contentType =
     blobType || (input.fileName.toLowerCase().endsWith('.webm') ? 'video/webm' : 'video/mp4');
+  const signal = input.signal;
 
-  let response: Response;
-  try {
-    response = await fetch(`/api/publish/clips?${params.toString()}`, {
-      method: 'POST',
-      headers: { 'Content-Type': contentType },
-      body: input.blob,
-      signal: AbortSignal.timeout(300_000),
-    });
-  } catch (error) {
-    if (error instanceof DOMException && error.name === 'TimeoutError') {
-      throw new Error('The upload timed out. Try a shorter clip or a better connection.');
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('The upload was cancelled.', 'AbortError'));
+      return;
     }
-    throw new Error('The upload could not reach Clutch. Check your connection and try again.');
-  }
-  if (!response.ok) {
-    throw new Error(await responseError(response, 'The clip could not be uploaded. Try again.'));
-  }
-  const payload = (await response.json().catch(() => null)) as {
-    clip?: Partial<PublishClip>;
-  } | null;
-  const clip = payload?.clip;
-  if (
-    !clip ||
-    typeof clip.id !== 'string' ||
-    typeof clip.fileName !== 'string' ||
-    typeof clip.sizeBytes !== 'number'
-  ) {
-    throw new Error('The upload finished but the response was unreadable. Try again.');
-  }
-  return clip as PublishClip;
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+    const onAbort = () => xhr.abort();
+    const finish = (next: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      next();
+    };
+
+    xhr.open('POST', `/api/publish/clips?${params.toString()}`);
+    xhr.setRequestHeader('Content-Type', contentType);
+    xhr.timeout = PUBLISH_UPLOAD_TIMEOUT_MS;
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) input.onProgress?.(Math.min(1, event.loaded / event.total));
+    };
+    xhr.onload = () => {
+      let payload: { clip?: Partial<PublishClip>; error?: unknown } | null = null;
+      try {
+        payload = JSON.parse(xhr.responseText) as {
+          clip?: Partial<PublishClip>;
+          error?: unknown;
+        } | null;
+      } catch {
+        payload = null;
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const message =
+          payload && typeof payload.error === 'string' && payload.error
+            ? payload.error
+            : 'The clip could not be uploaded. Try again.';
+        finish(() => reject(new Error(message)));
+        return;
+      }
+      const clip = payload?.clip;
+      if (
+        !clip ||
+        typeof clip.id !== 'string' ||
+        typeof clip.fileName !== 'string' ||
+        typeof clip.sizeBytes !== 'number'
+      ) {
+        finish(() =>
+          reject(new Error('The upload finished but the response was unreadable. Try again.')),
+        );
+        return;
+      }
+      input.onProgress?.(1);
+      finish(() => resolve(clip as PublishClip));
+    };
+    xhr.onerror = () =>
+      finish(() =>
+        reject(new Error('The upload could not reach Clutch. Check your connection and try again.')),
+      );
+    xhr.ontimeout = () =>
+      finish(() =>
+        reject(new Error('The upload timed out. Try a shorter clip or a better connection.')),
+      );
+    xhr.onabort = () =>
+      finish(() => reject(new DOMException('The upload was cancelled.', 'AbortError')));
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+    xhr.send(input.blob);
+  });
 }
 
 export async function fetchRecoverableClips(

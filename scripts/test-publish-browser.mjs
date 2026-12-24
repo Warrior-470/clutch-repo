@@ -1,8 +1,8 @@
 /**
- * Browser regression test for the Publish target picker.
+ * Browser regression test for the Publish panel.
  *
- * Posts one uploaded clip to one account, then selects a second account and
- * cross-posts the same clip. The picker must stay usable after the first post.
+ * Covers upload failure, retry, progress, cancel, TikTok privacy states, and
+ * cross-posting the same clip after a first post.
  *
  * Run: npm run build && npm run test:publish:browser
  * Optional: CLUTCH_TEST_URL=https://preview.example (uses an existing server)
@@ -135,10 +135,37 @@ try {
   });
   const page = await context.newPage();
   page.on('pageerror', (error) => pageErrors.push(error.message));
+  await page.addInitScript(() => {
+    const originalOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function open(method, url, ...rest) {
+      this.__publishTestUpload =
+        typeof url === 'string' && url.startsWith('/api/publish/clips?');
+      return originalOpen.call(this, method, url, ...rest);
+    };
+    const originalSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function send(body) {
+      if (this.__publishTestUpload) window.__publishTestUploadXhr = this;
+      return originalSend.call(this, body);
+    };
+  });
 
   const youtubeId = '11111111-1111-4111-8111-111111111111';
   const tiktokId = '33333333-3333-4333-8333-333333333333';
+  const tiktokEmptyId = '44444444-4444-4444-8444-444444444444';
   const clipId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const exportBytes = 256 * 1024;
+  const uploadedClip = {
+    id: clipId,
+    accountId: youtubeId,
+    provider: 'youtube',
+    title: 'The comeback starts here',
+    fileName: 'clutch-clip-02.mp4',
+    mimeType: 'video/mp4',
+    sizeBytes: exportBytes,
+    durationSeconds: 14,
+    aspectRatio: '9:16',
+    createdAt: 1,
+  };
   const accounts = [
     {
       id: youtubeId,
@@ -158,6 +185,15 @@ try {
       expiresAt: null,
       connectedAt: 2,
     },
+    {
+      id: tiktokEmptyId,
+      provider: 'tiktok',
+      displayName: 'TT Empty',
+      handle: '@empty',
+      avatarUrl: null,
+      expiresAt: null,
+      connectedAt: 3,
+    },
   ];
   const providers = [
     { id: 'youtube', label: 'YouTube' },
@@ -170,7 +206,7 @@ try {
     route.fulfill({
       status: 200,
       contentType: 'video/mp4',
-      body: Buffer.alloc(2048),
+      body: Buffer.alloc(exportBytes, 1),
     }),
   );
   await page.route(isPath('/api/publish/status'), (route) =>
@@ -179,37 +215,59 @@ try {
   await page.route(isPath('/api/publish/accounts'), (route) =>
     json(route, { accounts }),
   );
-  await page.route(/^.*\/api\/publish\/accounts\/[^/]+\/privacy-options$/, (route) => {
+  let tiktokPrivacyRequests = 0;
+  let releaseTiktokPrivacy = () => {};
+  const tiktokPrivacyGate = new Promise((resolve) => {
+    releaseTiktokPrivacy = resolve;
+  });
+  await page.route(/^.*\/api\/publish\/accounts\/[^/]+\/privacy-options$/, async (route) => {
     const accountId = new URL(route.request().url()).pathname.split('/')[4];
-    return json(route, {
-      privacyOptions:
-        accountId === tiktokId ? [{ value: 'public', label: 'Public' }] : [],
-    });
+    if (accountId === tiktokEmptyId) {
+      return json(route, { privacyOptions: [] });
+    }
+    if (accountId === tiktokId) {
+      tiktokPrivacyRequests += 1;
+      if (tiktokPrivacyRequests === 1) {
+        return json(route, { error: 'TikTok privacy test failed. Try again.' }, 502);
+      }
+      if (tiktokPrivacyRequests === 2) {
+        await tiktokPrivacyGate;
+      }
+      return json(route, { privacyOptions: [{ value: 'public', label: 'Public' }] });
+    }
+    return json(route, { privacyOptions: [] });
   });
   await page.route(isPath('/api/publish/clips/recoverable'), (route) =>
     json(route, { clips: [] }),
   );
   await page.route(isPath('/api/publish/history'), (route) => json(route, { entries: [] }));
-  await page.route(isPath('/api/publish/clips'), (route) =>
-    json(
-      route,
-      {
-        clip: {
-          id: clipId,
-          accountId: youtubeId,
-          provider: 'youtube',
-          title: 'The comeback starts here',
-          fileName: 'clutch-clip-02.mp4',
-          mimeType: 'video/mp4',
-          sizeBytes: 2048,
-          durationSeconds: 14,
-          aspectRatio: '9:16',
-          createdAt: 1,
-        },
-      },
-      201,
-    ),
-  );
+  let clipUploadRequests = 0;
+  let releaseHeldUpload = () => {};
+  const heldUploadGate = new Promise((resolve) => {
+    releaseHeldUpload = resolve;
+  });
+  let markHeldUploadStarted = () => {};
+  const heldUploadStarted = new Promise((resolve) => {
+    markHeldUploadStarted = resolve;
+  });
+  await page.route(isPath('/api/publish/clips'), async (route) => {
+    clipUploadRequests += 1;
+    if (clipUploadRequests === 1) {
+      await json(route, { error: 'The clip upload test failed. Try again.' }, 500);
+      return;
+    }
+    if (clipUploadRequests === 2) {
+      markHeldUploadStarted();
+      await heldUploadGate;
+      try {
+        await json(route, { clip: uploadedClip }, 201);
+      } catch {
+        // The test cancels this request.
+      }
+      return;
+    }
+    await json(route, { clip: uploadedClip }, 201);
+  });
   await page.route(/^.*\/api\/publish\/clips\/[^/]+\/post(?:\?|$)/, async (route) => {
     const url = new URL(route.request().url());
     const match = url.pathname.match(/^\/api\/publish\/clips\/([^/]+)\/post$/);
@@ -252,7 +310,42 @@ try {
   await page.getByText('Clip ready to post.', { exact: true }).waitFor({ timeout: 90_000 });
 
   const section = page.locator('.publish-panel');
-  await section.getByRole('button', { name: /Upload clip/i }).click();
+  await section.getByRole('button', { name: 'Upload clip', exact: true }).click();
+  await section.getByText('The clip upload test failed. Try again.').waitFor({ timeout: 10_000 });
+  if ((await section.locator('.publish-error').count()) === 0) {
+    throw new Error('Publish did not show the upload error.');
+  }
+  const retryUpload = section.getByRole('button', { name: 'Retry upload', exact: true });
+  await retryUpload.waitFor({ timeout: 5_000 });
+  await retryUpload.click();
+  await heldUploadStarted;
+  await section.getByRole('progressbar', { name: 'Clip upload progress' }).waitFor({
+    timeout: 5_000,
+  });
+  await page.evaluate((total) => {
+    const xhr = window.__publishTestUploadXhr;
+    if (!xhr) throw new Error('No publish upload request was found.');
+    xhr.upload.dispatchEvent(
+      new ProgressEvent('progress', {
+        lengthComputable: true,
+        loaded: Math.round(total / 4),
+        total,
+      }),
+    );
+  }, exportBytes);
+  await section.getByText('Uploading clip 25%').waitFor({ timeout: 5_000 });
+  const cancelUpload = section.getByRole('button', { name: 'Cancel', exact: true });
+  await cancelUpload.waitFor({ timeout: 5_000 });
+  await cancelUpload.click();
+  releaseHeldUpload();
+  await section.getByText('Upload canceled.').waitFor({ timeout: 5_000 });
+  if ((await section.getByRole('progressbar', { name: 'Clip upload progress' }).count()) > 0) {
+    throw new Error('Publish kept the upload progress after Cancel.');
+  }
+  if ((await section.locator('.publish-error').count()) > 0) {
+    throw new Error('Publish showed an error after Cancel.');
+  }
+  await section.getByRole('button', { name: 'Upload clip', exact: true }).click();
   await section.getByText('YouTube post details', { exact: false }).waitFor({ timeout: 15_000 });
 
   await section.getByRole('button', { name: /Post to YouTube/i }).click();
@@ -279,18 +372,59 @@ try {
     throw new Error('Publish showed an error after the first post.');
   }
 
+  const emptyButton = section.getByRole('button', { name: /TT Empty/ });
+  await emptyButton.click();
+  await section.getByText('TikTok post details', { exact: false }).waitFor({ timeout: 5_000 });
+  await section
+    .getByText('TikTok does not offer a privacy level that Clutch supports for this account.')
+    .waitFor({ timeout: 5_000 });
+  const postButton = section.getByRole('button', { name: /Post to TikTok/i });
+  if (!(await postButton.isDisabled())) {
+    throw new Error('The TikTok post button is enabled when the account has no privacy choices.');
+  }
+  await emptyButton.click();
+  await chooseTarget.waitFor({ timeout: 5_000 });
+
   await tiktokButton.click();
   await section.getByText('TikTok post details', { exact: false }).waitFor({ timeout: 5_000 });
+  await section.getByText('TikTok privacy test failed. Try again.').waitFor({ timeout: 5_000 });
+  if (!(await postButton.isDisabled())) {
+    throw new Error('The TikTok post button is enabled after the privacy load failed.');
+  }
+  const retryPrivacy = section.getByRole('button', { name: 'Try again', exact: true });
+  await retryPrivacy.waitFor({ timeout: 5_000 });
+  await retryPrivacy.click();
+  await section.getByText('Checking TikTok privacy options…').waitFor({ timeout: 5_000 });
+  if (!(await postButton.isDisabled())) {
+    throw new Error('The TikTok post button is enabled while privacy options load.');
+  }
+  releaseTiktokPrivacy();
+
   const tiktokPrivacy = section.locator('.publish-target-card .publish-select').first();
   await tiktokPrivacy.waitFor({ timeout: 5_000 });
-  if ((await tiktokPrivacy.inputValue()) !== 'public') {
-    throw new Error('TikTok privacy did not follow the creator-info choices.');
+  if ((await tiktokPrivacy.inputValue()) !== '') {
+    throw new Error('TikTok privacy was chosen before the user picked a level.');
   }
-  const tiktokPrivacyLabels = await tiktokPrivacy.locator('option').allTextContents();
-  if (tiktokPrivacyLabels.length !== 1 || tiktokPrivacyLabels[0].trim() !== 'Public') {
+  const tiktokPrivacyLabels = (await tiktokPrivacy.locator('option').allTextContents()).map(
+    (label) => label.trim(),
+  );
+  if (tiktokPrivacyLabels.join(', ') !== 'Choose privacy, Public') {
     throw new Error(`Unexpected TikTok privacy choices: ${tiktokPrivacyLabels.join(', ')}`);
   }
-  await section.getByRole('button', { name: /Post to TikTok/i }).click();
+  await section
+    .getByText('Choose a TikTok privacy level that this account allows.')
+    .waitFor({ timeout: 5_000 });
+  if (!(await postButton.isDisabled())) {
+    throw new Error('The TikTok post button is enabled before the user chooses a privacy level.');
+  }
+  await tiktokPrivacy.selectOption('public');
+  if ((await tiktokPrivacy.inputValue()) !== 'public') {
+    throw new Error('TikTok privacy did not use the chosen creator-info level.');
+  }
+  if (await postButton.isDisabled()) {
+    throw new Error('The TikTok post button stays disabled after the user chooses Public.');
+  }
+  await postButton.click();
   await section.locator('.publish-post-link', { hasText: 'TikTok' }).waitFor({ timeout: 10_000 });
   await page.waitForFunction(
     () => document.querySelectorAll('.publish-panel .publish-post-link').length >= 2,
@@ -312,7 +446,9 @@ try {
     throw new Error('The page reported errors.');
   }
 
-  console.log('PASS: posted to YouTube, then cross-posted the same clip to TikTok.');
+  console.log(
+    'PASS: retried, progressed, canceled, uploaded again, then posted to YouTube and TikTok.',
+  );
 } catch (error) {
   const lines = [error instanceof Error ? error.message : String(error)];
   if (pageErrors.length > 0) {

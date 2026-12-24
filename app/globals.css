@@ -2962,6 +2962,10 @@ p {
   gap: 10px;
 }
 
+.publish-upload-progress {
+  margin-top: 0;
+}
+
 .publish-upload-btn {
   height: 38px;
 }

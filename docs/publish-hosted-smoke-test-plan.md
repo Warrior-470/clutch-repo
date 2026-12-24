@@ -183,15 +183,16 @@ cross-posting.
    - X: **Post text**.
 2. Check the privacy default:
    - YouTube: **Private (default)**.
-   - TikTok: **Private (default)**.
+   - TikTok: **Private (default)** when the account allows it. Otherwise, choose a privacy level the panel shows and confirm it before posting.
    - Instagram and X: **Uses the account privacy setting**.
 3. Click the post button. Wait for the UI to show the post as complete and
    show the post link.
 4. Open the link and verify on the provider:
    - The post exists on the test account.
    - The title, caption, and description match the entered text.
-   - Visibility is private by default on YouTube and TikTok. Use the account
-     privacy for Instagram and X.
+   - Visibility is private by default on YouTube. On TikTok, use a privacy
+     level the account allows; Clutch selects Private when it is available.
+     Use the account privacy for Instagram and X.
 5. Check **Publish history**:
    - The entry shows **Posted**, the provider, account, text, and link.
    - For YouTube, the description and privacy also appear.
