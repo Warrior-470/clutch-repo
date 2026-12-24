@@ -1,0 +1,42 @@
+{
+  "name": "clutch",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Clutch finds the best moments in a stream and cuts them into captioned vertical clips.",
+  "scripts": {
+    "dev": "next dev",
+    "build": "node scripts/patch-workers-next.mjs && NEXT_PUBLIC_CLUTCH_RUNTIME=workers next build --webpack",
+    "build:node": "next build --webpack",
+    "start": "next start",
+    "start:node": "next start -H 0.0.0.0 -p ${PORT:-3000}",
+    "typecheck": "tsc --noEmit",
+    "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test --test-reporter=spec scripts/test-frame-exports.mjs scripts/test-highlights.mjs scripts/test-vod-import.mjs scripts/test-vod-limits.mjs scripts/test-twitch-login.mjs scripts/test-google-login.mjs scripts/test-title-header.mjs scripts/test-publish.mjs scripts/test-publish-routes.mjs scripts/test-publish-users.mjs",
+    "test:publish:browser": "node scripts/test-publish-browser.mjs",
+    "test:publish:recorder": "node scripts/test-publish-recorder-browser.mjs",
+    "test:saved-vod:browser": "node scripts/test-saved-vod-browser.mjs",
+    "test:vod-download:browser": "node scripts/test-vod-download-browser.mjs",
+    "demo": "node scripts/make-demo.mjs",
+    "smoke:hosted": "node scripts/hosted-smoke.mjs",
+    "smoke:publish:preflight": "node scripts/publish-preflight.mjs",
+    "smoke:hosted:setup": "node scripts/setup-hosted-browser.mjs"
+  },
+  "dependencies": {
+    "@ffmpeg-installer/ffmpeg": "1.1.0",
+    "ffmpeg-static": "^5.3.0",
+    "ffprobe-static": "^3.1.0",
+    "lucide-react": "^1.94.0",
+    "mux.js": "^6.3.0",
+    "next": "^16.5.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@opennextjs/cloudflare": "1.20.12",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "playwright": "^1.66.1",
+    "typescript": "^7.0.2",
+    "wrangler": "4.148.0"
+  }
+}

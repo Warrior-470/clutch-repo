@@ -1,0 +1,65 @@
+name: Publish browser test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  publish-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      CI: 'true'
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Verify browser can record MP4
+        run: |
+          node --input-type=module <<'NODE'
+          import { launchHeadlessChromium } from './scripts/setup-hosted-browser.mjs';
+
+          const browser = await launchHeadlessChromium();
+          try {
+            const page = await browser.newPage();
+            const supported = await page.evaluate(() =>
+              MediaRecorder.isTypeSupported('video/mp4;codecs=avc1,opus'),
+            );
+            if (!supported) {
+              throw new Error('The CI browser cannot record MP4 with avc1 and Opus.');
+            }
+            console.log('Browser can record MP4 with avc1 and Opus.');
+          } finally {
+            await browser.close();
+          }
+          NODE
+      - name: Run tests
+        run: npm test
+      - name: Build the app
+        run: npm run build
+      - name: Test the saved VOD player
+        run: npm run test:saved-vod:browser
+      - name: Test VOD link download
+        run: npm run test:vod-download:browser
+      - name: Test the Publish target picker
+        run: npm run test:publish:browser
+      - name: Test recorded Publish clips
+        run: npm run test:publish:recorder
