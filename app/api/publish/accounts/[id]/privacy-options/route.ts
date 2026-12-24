@@ -1,5 +1,5 @@
 import { NextRequest } from 'next/server';
-import { getPublishPrivacyOptions } from '@/lib/publish';
+import { getPublishPrivacyOptions, type PublishPrivacyOptionsResponse } from '@/lib/publish';
 import {
   PUBLISH_WORKSPACE_ID,
   getPublishRuntime,
@@ -40,10 +40,11 @@ export async function GET(
       return publishJsonError('That connected account was not found. Connect it again.', 404);
     }
     if (account.provider !== 'tiktok') {
-      return Response.json(
-        { privacyOptions: getPublishPrivacyOptions(account.provider) },
-        { headers: { 'Cache-Control': 'no-store' } },
-      );
+      const payload: PublishPrivacyOptionsResponse = {
+        privacyOptions: [...getPublishPrivacyOptions(account.provider)],
+        tiktokLimits: null,
+      };
+      return Response.json(payload, { headers: { 'Cache-Control': 'no-store' } });
     }
     const token = await getPublishAccessToken({
       db: publishRuntime.db,
@@ -52,10 +53,19 @@ export async function GET(
       accountId: account.id,
     });
     const creatorInfo = await fetchTikTokCreatorInfo(token.accessToken);
-    return Response.json(
-      { privacyOptions: mapTikTokPrivacyOptions(creatorInfo.privacyLevelOptions) },
-      { headers: { 'Cache-Control': 'no-store' } },
-    );
+    if (creatorInfo.maxVideoPostDurationSec === null) {
+      throw new PublishUploadError('TikTok did not return the account video limit. Try again.', 502);
+    }
+    const payload: PublishPrivacyOptionsResponse = {
+      privacyOptions: mapTikTokPrivacyOptions(creatorInfo.privacyLevelOptions),
+      tiktokLimits: {
+        maxVideoPostDurationSec: creatorInfo.maxVideoPostDurationSec,
+        commentDisabled: creatorInfo.commentDisabled,
+        duetDisabled: creatorInfo.duetDisabled,
+        stitchDisabled: creatorInfo.stitchDisabled,
+      },
+    };
+    return Response.json(payload, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     if (error instanceof PublishTokenError) {
       const status =

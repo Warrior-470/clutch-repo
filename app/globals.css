@@ -2929,6 +2929,17 @@ p {
   line-height: 1.45;
 }
 
+.publish-creator-limits {
+  display: grid;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--muted-2);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
 .publish-fit-issues {
   display: grid;
   gap: 4px;

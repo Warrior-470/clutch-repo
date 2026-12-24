@@ -406,6 +406,9 @@ test('account privacy options endpoint returns TikTok creator-info choices', asy
         data: {
           privacy_level_options: ['PUBLIC_TO_EVERYONE', 'MUTUAL_FOLLOW_FRIENDS'],
           max_video_post_duration_sec: 300,
+          comment_disabled: true,
+          duet_disabled: true,
+          stitch_disabled: false,
         },
         error: { code: 'ok', message: '' },
       });
@@ -418,6 +421,12 @@ test('account privacy options endpoint returns TikTok creator-info choices', asy
   assert.match(response.headers.get('cache-control') ?? '', /no-store/i);
   assert.deepEqual(await response.json(), {
     privacyOptions: [{ value: 'public', label: 'Public' }],
+    tiktokLimits: {
+      maxVideoPostDurationSec: 300,
+      commentDisabled: true,
+      duetDisabled: true,
+      stitchDisabled: false,
+    },
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].method, 'POST');

@@ -18,6 +18,7 @@ import {
   type PublishProviderId,
   type PublishRecoverableClip,
   type PublishStatus,
+  type PublishTikTokLimits,
 } from '@/lib/publish';
 import { getRuntimeMode, isAbortError } from '@/lib/client/api';
 import {
@@ -52,6 +53,7 @@ interface PublishNotice {
 interface TikTokPrivacyState {
   status: 'loading' | 'ready' | 'error';
   options: PublishPrivacyOption[];
+  limits: PublishTikTokLimits | null;
   message: string | null;
 }
 
@@ -72,6 +74,38 @@ function tiktokPrivacyMessage(
     return 'Choose a TikTok privacy level that this account allows.';
   }
   return null;
+}
+
+function formatTikTokLimit(seconds: number): string {
+  const total = Math.max(1, Math.round(seconds));
+  if (total < 60) return `${total} second${total === 1 ? '' : 's'}`;
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  const minuteText = `${minutes} minute${minutes === 1 ? '' : 's'}`;
+  return rest === 0 ? minuteText : `${minuteText} ${rest} second${rest === 1 ? '' : 's'}`;
+}
+
+function tiktokLimitNotes(limits: PublishTikTokLimits): string[] {
+  const notes = [`Max video length: ${formatTikTokLimit(limits.maxVideoPostDurationSec)}.`];
+  if (limits.commentDisabled) notes.push('Comments are disabled for this account.');
+  if (limits.duetDisabled) notes.push('Duets are disabled for this account.');
+  if (limits.stitchDisabled) notes.push('Stitches are disabled for this account.');
+  return notes;
+}
+
+function tiktokDurationMessage(
+  state: TikTokPrivacyState | undefined,
+  durationSeconds: number | null | undefined,
+): string | null {
+  if (!state || state.status !== 'ready' || !state.limits) return null;
+  if (
+    typeof durationSeconds !== 'number' ||
+    !Number.isFinite(durationSeconds) ||
+    durationSeconds <= state.limits.maxVideoPostDurationSec
+  ) {
+    return null;
+  }
+  return `This clip is too long for TikTok. This account allows up to ${formatTikTokLimit(state.limits.maxVideoPostDurationSec)}. Export a shorter clip and try again.`;
 }
 
 function friendlyError(error: unknown, fallback: string): string {
@@ -199,18 +233,32 @@ export function PublishPanel({
     setTiktokPrivacy((previous) => {
       const next = { ...previous };
       for (const accountId of accountIds) {
-        next[accountId] = { status: 'loading', options: [], message: null };
+        next[accountId] = { status: 'loading', options: [], limits: null, message: null };
       }
       return next;
     });
     const loadOptions = async () => {
       for (const accountId of accountIds) {
         try {
-          const options = await fetchPublishPrivacyOptions(accountId, controller.signal);
+          const result = await fetchPublishPrivacyOptions(accountId, controller.signal);
           if (!active) return;
+          const options = result.privacyOptions;
+          const limits = result.tiktokLimits;
+          if (!limits) {
+            setTiktokPrivacy((previous) => ({
+              ...previous,
+              [accountId]: {
+                status: 'error',
+                options: [],
+                limits: null,
+                message: 'TikTok did not return the account video limit. Try again.',
+              },
+            }));
+            continue;
+          }
           setTiktokPrivacy((previous) => ({
             ...previous,
-            [accountId]: { status: 'ready', options, message: null },
+            [accountId]: { status: 'ready', options, limits, message: null },
           }));
           setTargetDetails((previous) => {
             const base =
@@ -231,6 +279,7 @@ export function PublishPanel({
             [accountId]: {
               status: 'error',
               options: [],
+              limits: null,
               message: friendlyError(
                 loadError,
                 'Could not load TikTok privacy options. Try again.',
@@ -605,6 +654,7 @@ export function PublishPanel({
 
   const providerLabels = new Map(status.providers.map((provider) => [provider.id, provider.label]));
   const uploadPercent = Math.round(uploadProgress * 100);
+  const clipDurationSeconds = uploaded?.durationSeconds ?? duration ?? null;
   const selectedAccount =
     accounts.find((account) => account.id === selectedAccountId) ?? accounts[0] ?? null;
   const uploadedAccount = uploaded
@@ -635,6 +685,11 @@ export function PublishPanel({
     ({ account, details }) =>
       tiktokPrivacyMessage(account.provider, tiktokPrivacy[account.id], details.privacy) !==
       null,
+  );
+  const hasBlockingTikTokDuration = postableTargets.some(
+    ({ account }) =>
+      account.provider === 'tiktok' &&
+      tiktokDurationMessage(tiktokPrivacy[account.id], clipDurationSeconds) !== null,
   );
   const postTargetLabel =
     postableTargetAccounts.length === 0
@@ -814,6 +869,17 @@ export function PublishPanel({
                         details.privacy &&
                           privacyOptions.some((option) => option.value === details.privacy),
                       );
+                      const limitNotes =
+                        tiktokState?.status === 'ready' && tiktokState.limits
+                          ? tiktokLimitNotes(tiktokState.limits)
+                          : [];
+                      const durationMessage = tiktokDurationMessage(
+                        tiktokState,
+                        clipDurationSeconds,
+                      );
+                      const allIssues = durationMessage
+                        ? [...issues, { message: durationMessage, blocking: true }]
+                        : issues;
                       const captionLimit = PUBLISH_CAPTION_MAX_LENGTH[account.provider];
                       const captionLabel =
                         account.provider === 'youtube'
@@ -911,9 +977,16 @@ export function PublishPanel({
                               )}
                             </>
                           )}
-                          {issues.length > 0 && (
+                          {limitNotes.length > 0 && (
+                            <ul className="publish-creator-limits">
+                              {limitNotes.map((note) => (
+                                <li key={note}>{note}</li>
+                              ))}
+                            </ul>
+                          )}
+                          {allIssues.length > 0 && (
                             <ul className="publish-fit-issues">
-                              {issues.map((issue) => (
+                              {allIssues.map((issue) => (
                                 <li
                                   key={issue.message}
                                   className={issue.blocking ? 'is-block' : 'is-warn'}
@@ -937,6 +1010,7 @@ export function PublishPanel({
                       posting ||
                       postableTargetAccounts.length === 0 ||
                       hasBlockingFit ||
+                      hasBlockingTikTokDuration ||
                       hasBlockingTikTokPrivacy
                     }
                   >
@@ -950,9 +1024,11 @@ export function PublishPanel({
                   <span className="publish-hint">
                     {hasBlockingFit
                       ? 'Fix the clip fit issues before posting.'
-                      : hasBlockingTikTokPrivacy
-                        ? 'Check the TikTok privacy options before posting.'
-                        : 'Uploads the hosted clip to each selected account.'}
+                      : hasBlockingTikTokDuration
+                        ? 'Shorten the clip for TikTok before posting.'
+                        : hasBlockingTikTokPrivacy
+                          ? 'Check the TikTok privacy options before posting.'
+                          : 'Uploads the hosted clip to each selected account.'}
                   </span>
                 </div>
                 <div className="publish-actions-row">

@@ -1,8 +1,8 @@
 /**
  * Browser regression test for the Publish panel.
  *
- * Covers upload failure, retry, progress, cancel, TikTok privacy states, and
- * cross-posting the same clip after a first post.
+ * Covers upload failure, retry, progress, cancel, TikTok privacy states and
+ * creator limits, and cross-posting the same clip after a first post.
  *
  * Run: npm run build && npm run test:publish:browser
  * Optional: CLUTCH_TEST_URL=https://preview.example (uses an existing server)
@@ -152,6 +152,7 @@ try {
   const youtubeId = '11111111-1111-4111-8111-111111111111';
   const tiktokId = '33333333-3333-4333-8333-333333333333';
   const tiktokEmptyId = '44444444-4444-4444-8444-444444444444';
+  const tiktokShortId = '55555555-5555-4555-8555-555555555555';
   const clipId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const exportBytes = 256 * 1024;
   const uploadedClip = {
@@ -194,6 +195,15 @@ try {
       expiresAt: null,
       connectedAt: 3,
     },
+    {
+      id: tiktokShortId,
+      provider: 'tiktok',
+      displayName: 'TT Short',
+      handle: '@short',
+      avatarUrl: null,
+      expiresAt: null,
+      connectedAt: 4,
+    },
   ];
   const providers = [
     { id: 'youtube', label: 'YouTube' },
@@ -215,6 +225,13 @@ try {
   await page.route(isPath('/api/publish/accounts'), (route) =>
     json(route, { accounts }),
   );
+  const limitsFor = (maxVideoPostDurationSec, flags = {}) => ({
+    maxVideoPostDurationSec,
+    commentDisabled: false,
+    duetDisabled: false,
+    stitchDisabled: false,
+    ...flags,
+  });
   let tiktokPrivacyRequests = 0;
   let releaseTiktokPrivacy = () => {};
   const tiktokPrivacyGate = new Promise((resolve) => {
@@ -223,7 +240,16 @@ try {
   await page.route(/^.*\/api\/publish\/accounts\/[^/]+\/privacy-options$/, async (route) => {
     const accountId = new URL(route.request().url()).pathname.split('/')[4];
     if (accountId === tiktokEmptyId) {
-      return json(route, { privacyOptions: [] });
+      return json(route, { privacyOptions: [], tiktokLimits: limitsFor(300) });
+    }
+    if (accountId === tiktokShortId) {
+      return json(route, {
+        privacyOptions: [
+          { value: 'private', label: 'Private (default)' },
+          { value: 'public', label: 'Public' },
+        ],
+        tiktokLimits: limitsFor(10, { commentDisabled: true }),
+      });
     }
     if (accountId === tiktokId) {
       tiktokPrivacyRequests += 1;
@@ -233,9 +259,12 @@ try {
       if (tiktokPrivacyRequests === 2) {
         await tiktokPrivacyGate;
       }
-      return json(route, { privacyOptions: [{ value: 'public', label: 'Public' }] });
+      return json(route, {
+        privacyOptions: [{ value: 'public', label: 'Public' }],
+        tiktokLimits: limitsFor(300, { duetDisabled: true, stitchDisabled: true }),
+      });
     }
-    return json(route, { privacyOptions: [] });
+    return json(route, { privacyOptions: [], tiktokLimits: limitsFor(300) });
   });
   await page.route(isPath('/api/publish/clips/recoverable'), (route) =>
     json(route, { clips: [] }),
@@ -372,13 +401,30 @@ try {
     throw new Error('Publish showed an error after the first post.');
   }
 
+  const postButton = section.getByRole('button', { name: /Post to TikTok/i });
+  const shortButton = section.getByRole('button', { name: /TT Short/ });
+  await shortButton.click();
+  await section.getByText('TikTok post details', { exact: false }).waitFor({ timeout: 5_000 });
+  await section.getByText('Max video length: 10 seconds.').waitFor({ timeout: 5_000 });
+  await section.getByText('Comments are disabled for this account.').waitFor({ timeout: 5_000 });
+  await section
+    .getByText(
+      'This clip is too long for TikTok. This account allows up to 10 seconds. Export a shorter clip and try again.',
+    )
+    .waitFor({ timeout: 5_000 });
+  await section.getByText('Shorten the clip for TikTok before posting.').waitFor({ timeout: 5_000 });
+  if (!(await postButton.isDisabled())) {
+    throw new Error('The TikTok post button is enabled for a clip that is too long.');
+  }
+  await shortButton.click();
+  await chooseTarget.waitFor({ timeout: 5_000 });
+
   const emptyButton = section.getByRole('button', { name: /TT Empty/ });
   await emptyButton.click();
   await section.getByText('TikTok post details', { exact: false }).waitFor({ timeout: 5_000 });
   await section
     .getByText('TikTok does not offer a privacy level that Clutch supports for this account.')
     .waitFor({ timeout: 5_000 });
-  const postButton = section.getByRole('button', { name: /Post to TikTok/i });
   if (!(await postButton.isDisabled())) {
     throw new Error('The TikTok post button is enabled when the account has no privacy choices.');
   }
@@ -402,6 +448,9 @@ try {
 
   const tiktokPrivacy = section.locator('.publish-target-card .publish-select').first();
   await tiktokPrivacy.waitFor({ timeout: 5_000 });
+  await section.getByText('Max video length: 5 minutes.').waitFor({ timeout: 5_000 });
+  await section.getByText('Duets are disabled for this account.').waitFor({ timeout: 5_000 });
+  await section.getByText('Stitches are disabled for this account.').waitFor({ timeout: 5_000 });
   if ((await tiktokPrivacy.inputValue()) !== '') {
     throw new Error('TikTok privacy was chosen before the user picked a level.');
   }
@@ -447,7 +496,7 @@ try {
   }
 
   console.log(
-    'PASS: retried, progressed, canceled, uploaded again, then posted to YouTube and TikTok.',
+    'PASS: retried, progressed, canceled, uploaded again, checked TikTok limits, then posted to YouTube and TikTok.',
   );
 } catch (error) {
   const lines = [error instanceof Error ? error.message : String(error)];

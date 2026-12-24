@@ -8,10 +8,12 @@ import {
   type PublishPost,
   type PublishPostDetails,
   type PublishPrivacyOption,
+  type PublishPrivacyOptionsResponse,
   type PublishProviderId,
   type PublishProviderInfo,
   type PublishRecoverableClip,
   type PublishStatus,
+  type PublishTikTokLimits,
 } from '@/lib/publish';
 import type { AspectRatioId } from '@/lib/types';
 
@@ -81,10 +83,23 @@ export async function fetchPublishAccounts(signal?: AbortSignal): Promise<Publis
   return parseAccounts(payload);
 }
 
+function parseTikTokLimits(raw: unknown): PublishTikTokLimits | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const max = record.maxVideoPostDurationSec;
+  if (typeof max !== 'number' || !Number.isFinite(max) || max <= 0) return null;
+  return {
+    maxVideoPostDurationSec: max,
+    commentDisabled: record.commentDisabled === true,
+    duetDisabled: record.duetDisabled === true,
+    stitchDisabled: record.stitchDisabled === true,
+  };
+}
+
 export async function fetchPublishPrivacyOptions(
   accountId: string,
   signal?: AbortSignal,
-): Promise<PublishPrivacyOption[]> {
+): Promise<PublishPrivacyOptionsResponse> {
   const response = await fetch(
     `/api/publish/accounts/${encodeURIComponent(accountId)}/privacy-options`,
     { cache: 'no-store', signal },
@@ -96,8 +111,11 @@ export async function fetchPublishPrivacyOptions(
   }
   const payload = (await response.json().catch(() => null)) as {
     privacyOptions?: unknown;
+    tiktokLimits?: unknown;
   } | null;
-  if (!payload || !Array.isArray(payload.privacyOptions)) return [];
+  if (!payload || !Array.isArray(payload.privacyOptions)) {
+    return { privacyOptions: [], tiktokLimits: null };
+  }
   const options: PublishPrivacyOption[] = [];
   for (const raw of payload.privacyOptions) {
     if (!raw || typeof raw !== 'object') continue;
@@ -106,7 +124,7 @@ export async function fetchPublishPrivacyOptions(
     if (options.some((option) => option.value === record.value)) continue;
     options.push({ value: record.value, label: record.label });
   }
-  return options;
+  return { privacyOptions: options, tiktokLimits: parseTikTokLimits(payload.tiktokLimits) };
 }
 
 export async function disconnectPublishAccount(accountId: string): Promise<void> {

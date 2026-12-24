@@ -82,6 +82,18 @@ export interface PublishPrivacyOption {
   label: string;
 }
 
+export interface PublishTikTokLimits {
+  maxVideoPostDurationSec: number;
+  commentDisabled: boolean;
+  duetDisabled: boolean;
+  stitchDisabled: boolean;
+}
+
+export interface PublishPrivacyOptionsResponse {
+  privacyOptions: PublishPrivacyOption[];
+  tiktokLimits: PublishTikTokLimits | null;
+}
+
 export const PUBLISH_CAPTION_MAX_LENGTH: Record<PublishProviderId, number> = {
   youtube: 100,
   tiktok: 2200,
