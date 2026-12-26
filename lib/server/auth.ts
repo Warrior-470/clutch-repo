@@ -1,4 +1,5 @@
 import type { NextRequest } from 'next/server';
+import { readAuthRuntimeValues, type AuthRuntimeValues } from '@/lib/auth-env';
 import {
   CLUTCH_SESSION_COOKIE,
   authUserProvider,
@@ -102,16 +103,23 @@ async function readBindingsEnv(): Promise<Record<string, unknown>> {
   }
 }
 
-function envReader(env: Record<string, unknown>): (key: string) => string | undefined {
-  return (key: string) => {
-    const fromEnv = env[key];
-    return typeof fromEnv === 'string' ? fromEnv : process.env[key];
-  };
+function readEnvValue(
+  bindings: Record<string, unknown>,
+  runtime: AuthRuntimeValues,
+  key: keyof AuthRuntimeValues,
+): string | undefined {
+  const fromBindings = bindings[key];
+  if (typeof fromBindings === 'string' && fromBindings.trim()) return fromBindings;
+  const fromRuntime = runtime[key];
+  if (typeof fromRuntime === 'string' && fromRuntime.trim()) return fromRuntime;
+  return process.env[key];
 }
 
-/** Reads Twitch and Google login settings from Workers bindings or local process env. */
+/** Reads Twitch and Google login settings from every runtime env source. */
 export async function getLoginRuntimes(): Promise<LoginRuntimes> {
-  const value = envReader(await readBindingsEnv());
+  const bindings = await readBindingsEnv();
+  const runtime = readAuthRuntimeValues();
+  const value = (key: keyof AuthRuntimeValues) => readEnvValue(bindings, runtime, key);
   const twitch = resolveTwitchLoginSettings({
     TWITCH_LOGIN_CLIENT_ID: value('TWITCH_LOGIN_CLIENT_ID'),
     TWITCH_LOGIN_CLIENT_SECRET: value('TWITCH_LOGIN_CLIENT_SECRET'),

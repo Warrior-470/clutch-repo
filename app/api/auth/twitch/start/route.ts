@@ -25,7 +25,14 @@ function loginRedirect(req: NextRequest, location: string): NextResponse {
 export async function GET(req: NextRequest) {
   const auth = await getTwitchLoginRuntime();
   if (!auth.enabled || !auth.clientId || !auth.clientSecret || !auth.sessionSecret) {
-    return loginRedirect(req, '/login?error=not_configured');
+    const missing = [
+      !auth.clientId && 'client_id',
+      !auth.clientSecret && 'client_secret',
+      !auth.sessionSecret && 'session_secret',
+    ].filter(Boolean);
+    console.error('[auth] Twitch start is missing settings', missing.join(',') || 'unknown');
+    const detail = missing.length > 0 ? `&missing=${encodeURIComponent(missing.join(','))}` : '';
+    return loginRedirect(req, `/login?error=not_configured${detail}`);
   }
 
   let redirectUri: string;

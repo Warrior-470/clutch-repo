@@ -395,7 +395,10 @@ test('Twitch callback rejects missing state, bad state, and cancelled consent', 
       headers: { cookie: `${TWITCH_OAUTH_COOKIE}=${sealed}` },
     }),
   );
-  assert.equal(badState.headers.get('location'), 'https://clutch.example/login?error=failed');
+  assert.equal(
+    badState.headers.get('location'),
+    'https://clutch.example/login?error=failed&reason=state_mismatch',
+  );
 
   const cancelled = await loginCallback(
     new NextRequest('https://clutch.example/api/auth/twitch/callback?error=access_denied&state=good-state', {
@@ -599,6 +602,31 @@ test('Twitch login routes prefer Sites runtime settings over process.env', async
   assert.equal(res.status, 302);
   const authorize = new URL(res.headers.get('location'));
   assert.equal(authorize.searchParams.get('client_id'), 'twitch-client-id');
+  assert.ok(responseCookie(res, TWITCH_OAUTH_COOKIE));
+});
+
+test('Twitch login routes fall back to the synchronous Cloudflare runtime env', async () => {
+  delete globalThis.__twitchAuthTestEnv;
+  delete process.env.TWITCH_LOGIN_CLIENT_ID;
+  delete process.env.TWITCH_LOGIN_CLIENT_SECRET;
+  delete process.env.CLUTCH_SESSION_SECRET;
+  process.env.CLUTCH_ACCESS_PASSWORD = 'stale-build-password';
+  Object.defineProperty(globalThis, Symbol.for('__cloudflare-context__'), {
+    configurable: true,
+    value: {
+      env: {
+        TWITCH_LOGIN_CLIENT_ID: 'sync-client-id',
+        TWITCH_LOGIN_CLIENT_SECRET: 'sync-client-secret',
+        CLUTCH_ACCESS_PASSWORD: 'sync-password',
+      },
+    },
+  });
+  const res = await startLogin(
+    new NextRequest('https://clutch.example/api/auth/twitch/start'),
+  );
+  assert.equal(res.status, 302);
+  const authorize = new URL(res.headers.get('location'));
+  assert.equal(authorize.searchParams.get('client_id'), 'sync-client-id');
   assert.ok(responseCookie(res, TWITCH_OAUTH_COOKIE));
 });
 

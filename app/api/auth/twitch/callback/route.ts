@@ -40,15 +40,28 @@ function redirectTo(req: NextRequest, location: string, clearState: boolean): Ne
   return response;
 }
 
-function errorRedirect(req: NextRequest, code: string, clearState = true): NextResponse {
-  return redirectTo(req, `/login?error=${encodeURIComponent(code)}`, clearState);
+function errorRedirect(
+  req: NextRequest,
+  code: string,
+  clearState = true,
+  reason?: string,
+): NextResponse {
+  const detail = reason ? `&reason=${encodeURIComponent(reason)}` : '';
+  return redirectTo(req, `/login?error=${encodeURIComponent(code)}${detail}`, clearState);
 }
 
 export async function GET(req: NextRequest) {
   const runtimes = await getLoginRuntimes();
   const auth = runtimes.twitch;
   if (!auth.enabled || !auth.clientId || !auth.clientSecret || !auth.sessionSecret) {
-    return errorRedirect(req, 'not_configured', false);
+    const missing = [
+      !auth.clientId && 'client_id',
+      !auth.clientSecret && 'client_secret',
+      !auth.sessionSecret && 'session_secret',
+    ].filter(Boolean);
+    console.error('[auth] Twitch callback is missing settings', missing.join(',') || 'unknown');
+    const detail = missing.length > 0 ? `&missing=${encodeURIComponent(missing.join(','))}` : '';
+    return redirectTo(req, `/login?error=not_configured${detail}`, false);
   }
 
   const savedState = await openTwitchOAuthState(
@@ -60,15 +73,19 @@ export async function GET(req: NextRequest) {
   const params = req.nextUrl.searchParams;
   const returnedState = params.get('state');
   if (!returnedState || !authSafeEqualStrings(returnedState, savedState.state)) {
-    return errorRedirect(req, 'failed');
+    return errorRedirect(req, 'failed', true, 'state_mismatch');
   }
   const oauthError = params.get('error');
   if (oauthError) {
-    return errorRedirect(req, oauthError === 'access_denied' ? 'cancelled' : 'failed');
+    if (oauthError === 'access_denied') return errorRedirect(req, 'cancelled');
+    if (oauthError === 'redirect_mismatch') {
+      return errorRedirect(req, 'redirect_mismatch', true, 'twitch_redirect_mismatch');
+    }
+    return errorRedirect(req, 'failed', true, 'twitch_denied');
   }
 
   const code = params.get('code');
-  if (!code) return errorRedirect(req, 'failed');
+  if (!code) return errorRedirect(req, 'failed', true, 'no_code');
 
   try {
     const redirectUri = buildTwitchRedirectUri(req.nextUrl, auth.redirectBase);
@@ -101,10 +118,11 @@ export async function GET(req: NextRequest) {
     });
     return response;
   } catch (error) {
-    console.error(
-      '[auth] Twitch login callback failed',
-      error instanceof Error ? error.name : 'unknown',
-    );
-    return errorRedirect(req, 'failed');
+    const reason = error instanceof TwitchLoginError ? error.code : 'unexpected';
+    console.error('[auth] Twitch login callback failed', reason);
+    if (reason.startsWith('redirect_uri')) {
+      return errorRedirect(req, 'redirect_mismatch', true, reason);
+    }
+    return errorRedirect(req, 'failed', true, reason);
   }
 }

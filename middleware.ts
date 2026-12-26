@@ -67,8 +67,22 @@ function unauthorized(request: NextRequest): NextResponse {
   });
 }
 
+const PASSTHROUGH_ERRORS = new Set([
+  'redirect_mismatch',
+  'access_denied',
+  'not_allowed',
+  'expired',
+  'failed',
+  'cancelled',
+  'not_configured',
+]);
+
 function loginRedirect(request: NextRequest, error?: string): NextResponse {
   const returnTo = `${request.nextUrl.pathname}${request.nextUrl.search}`;
+  const incomingError = request.nextUrl.searchParams.get('error');
+  if (!error && incomingError && PASSTHROUGH_ERRORS.has(incomingError)) {
+    error = incomingError;
+  }
   const params = new URLSearchParams();
   if (
     returnTo &&

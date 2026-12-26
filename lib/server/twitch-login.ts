@@ -8,10 +8,34 @@ export const TWITCH_LOGIN_SCOPES = ['user:read:email'] as const;
 const MAX_AVATAR_URL_LENGTH = 512;
 
 export class TwitchLoginError extends Error {
-  constructor(message: string) {
+  /** Short, safe code for logs and the login page. Never holds secrets. */
+  readonly code: string;
+  constructor(message: string, code = 'unknown') {
     super(message);
     this.name = 'TwitchLoginError';
+    this.code = code;
   }
+}
+
+/** Maps a Twitch token error payload to a short, safe code. */
+export function tokenErrorCode(
+  response: Response,
+  payload: Record<string, unknown> | null,
+): string {
+  const message = typeof payload?.message === 'string' ? payload.message : '';
+  const raw = `${message} ${typeof payload?.error === 'string' ? payload.error : ''}`.toLowerCase();
+  if (raw.includes('invalid client') || raw.includes('client secret')) return 'client_secret';
+  if (raw.includes('authorization code') || raw.includes('invalid code')) return 'code';
+  if (raw.includes('scope')) return 'scope';
+  if (raw.includes('redirect')) {
+    const slug = message
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 60);
+    return `redirect_uri_${slug || 'invalid'}`;
+  }
+  return `token_${response.status}`;
 }
 
 export interface TwitchAuthorizeInput {
@@ -92,15 +116,18 @@ export async function exchangeTwitchLoginCode(input: ExchangeTwitchCodeInput): P
       body,
     });
   } catch {
-    throw new TwitchLoginError('Could not reach Twitch. Try again.');
+    throw new TwitchLoginError('Could not reach Twitch. Try again.', 'token_network');
   }
   const payload = await readJsonObject(response);
   if (!response.ok) {
-    throw new TwitchLoginError('Twitch did not approve the login. Try again.');
+    throw new TwitchLoginError(
+      'Twitch did not approve the login. Try again.',
+      tokenErrorCode(response, payload),
+    );
   }
   const accessToken = typeof payload?.access_token === 'string' ? payload.access_token.trim() : '';
   if (!accessToken) {
-    throw new TwitchLoginError('Twitch did not return a login token. Try again.');
+    throw new TwitchLoginError('Twitch did not return a login token. Try again.', 'token_empty');
   }
   return accessToken;
 }
@@ -162,15 +189,18 @@ export async function fetchTwitchLoginUser(input: FetchTwitchUserInput): Promise
       cache: 'no-store',
     });
   } catch {
-    throw new TwitchLoginError('Could not reach Twitch. Try again.');
+    throw new TwitchLoginError('Could not reach Twitch. Try again.', 'user_network');
   }
   if (!response.ok) {
-    throw new TwitchLoginError('Could not read your Twitch account. Try again.');
+    throw new TwitchLoginError(
+      'Could not read your Twitch account. Try again.',
+      `user_${response.status}`,
+    );
   }
   const payload = await readJsonObject(response);
   const user = parseTwitchLoginUser(payload);
   if (!user) {
-    throw new TwitchLoginError('Could not read your Twitch account. Try again.');
+    throw new TwitchLoginError('Could not read your Twitch account. Try again.', 'user_profile');
   }
   return user;
 }

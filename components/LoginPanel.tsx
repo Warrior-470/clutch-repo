@@ -6,6 +6,8 @@ import { normalizeReturnTo, type ClutchAuthUser } from '@/lib/auth';
 
 interface LoginPanelProps {
   error: string | null;
+  missing?: string | null;
+  reason?: string | null;
   returnTo: string;
 }
 
@@ -21,10 +23,26 @@ const ERROR_MESSAGES: Record<string, string> = {
   failed: 'Could not log in. Try again.',
   not_allowed: 'This account is not allowed to use Clutch.',
   not_configured: 'Login is not set up on this host yet.',
+  redirect_mismatch:
+    'Twitch did not accept the callback URL. Set the Twitch app OAuth Redirect URL to this site with /api/auth/twitch/callback, with no trailing slash.',
 };
 
-export default function LoginPanel({ error, returnTo }: LoginPanelProps) {
+const MISSING_SETTING_LABELS: Record<string, string> = {
+  client_id: 'TWITCH_LOGIN_CLIENT_ID',
+  client_secret: 'TWITCH_LOGIN_CLIENT_SECRET',
+  session_secret: 'CLUTCH_SESSION_SECRET (or CLUTCH_ACCESS_PASSWORD)',
+};
+
+export default function LoginPanel({ error, missing = null, reason = null, returnTo }: LoginPanelProps) {
   const safeReturnTo = normalizeReturnTo(returnTo);
+  const safeReason = reason && /^[a-z0-9_]{1,80}$/.test(reason) ? reason : null;
+  const missingSettings = (missing ?? '')
+    .split(',')
+    .map((name) => name.trim())
+    .filter((name) => name.length > 0);
+  const missingLabels = missingSettings.map(
+    (name) => MISSING_SETTING_LABELS[name] ?? name,
+  );
   const [status, setStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [twitchLoginEnabled, setTwitchLoginEnabled] = useState(false);
   const [googleLoginEnabled, setGoogleLoginEnabled] = useState(false);
@@ -42,9 +60,22 @@ export default function LoginPanel({ error, returnTo }: LoginPanelProps) {
           window.location.replace(safeReturnTo);
           return;
         }
-        setTwitchLoginEnabled(payload.twitchLoginEnabled === true);
-        setGoogleLoginEnabled(payload.googleLoginEnabled === true);
+        const twitchEnabled = payload.twitchLoginEnabled === true;
+        const googleEnabled = payload.googleLoginEnabled === true;
+        setTwitchLoginEnabled(twitchEnabled);
+        setGoogleLoginEnabled(googleEnabled);
         setStatus('ready');
+        if (
+          error === 'not_configured' &&
+          missingSettings.length === 0 &&
+          (twitchEnabled || googleEnabled)
+        ) {
+          const url = new URL(window.location.href);
+          url.searchParams.delete('error');
+          url.searchParams.delete('missing');
+          url.searchParams.delete('reason');
+          window.history.replaceState(null, '', `${url.pathname}${url.search}`);
+        }
       })
       .catch(() => {
         if (!cancelled) setStatus('failed');
@@ -52,10 +83,21 @@ export default function LoginPanel({ error, returnTo }: LoginPanelProps) {
     return () => {
       cancelled = true;
     };
-  }, [safeReturnTo]);
+  }, [safeReturnTo, error, missing]);
 
-  const errorMessage = error ? (ERROR_MESSAGES[error] ?? ERROR_MESSAGES.failed) : null;
   const loginEnabled = twitchLoginEnabled || googleLoginEnabled;
+  const missingDetail =
+    missingLabels.length > 0
+      ? `Twitch login is not set up on this host yet. Missing settings: ${missingLabels.join(', ')}.`
+      : null;
+  const reasonDetail = safeReason ? ` (detail: ${safeReason})` : '';
+  const errorMessage =
+    error === 'not_configured'
+      ? missingDetail ??
+        (status === 'ready' && !loginEnabled ? ERROR_MESSAGES.not_configured : null)
+      : error
+        ? `${ERROR_MESSAGES[error] ?? ERROR_MESSAGES.failed}${reasonDetail}`
+        : null;
 
   return (
     <div className="login-page">
@@ -105,7 +147,7 @@ export default function LoginPanel({ error, returnTo }: LoginPanelProps) {
           </div>
         )}
 
-        {status === 'ready' && !loginEnabled && (
+        {status === 'ready' && !loginEnabled && !errorMessage && (
           <p className="login-message">Login is not set up on this host yet.</p>
         )}
 
