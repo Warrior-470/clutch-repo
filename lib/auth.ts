@@ -23,9 +23,16 @@ export interface ClutchAuthUser {
   provider?: AuthProvider;
 }
 
+export interface ClutchTwitchAccess {
+  accessToken: string;
+  refreshToken: string | null;
+  scopes: string[];
+}
+
 export interface ClutchSession {
   user: ClutchAuthUser;
   expiresAt: number;
+  twitchAccess?: ClutchTwitchAccess;
 }
 
 export interface TwitchOAuthState {
@@ -219,10 +226,30 @@ function isShortText(value: unknown, maxLength = 128): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLength;
 }
 
+function cleanSessionToken(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 512 || /[\u0000-\u0020\u007f]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function parseSessionScopes(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length > 20) return null;
+  const scopes: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== 'string') return null;
+    const scope = entry.trim();
+    if (!/^[a-z0-9:_-]{1,80}$/.test(scope) || scopes.includes(scope)) continue;
+    scopes.push(scope);
+  }
+  return scopes;
+}
+
 export async function createClutchSession(
   user: ClutchAuthUser,
   secret: string,
   now = Date.now(),
+  twitchAccess?: ClutchTwitchAccess,
 ): Promise<string> {
   const payload: Record<string, unknown> = {
     v: 1,
@@ -232,7 +259,17 @@ export async function createClutchSession(
     avatar: user.avatarUrl,
     exp: Math.floor(now / 1000) + CLUTCH_SESSION_MAX_AGE_SECONDS,
   };
-  if (user.provider === 'google') payload.provider = 'google';
+  if (user.provider === 'google') {
+    payload.provider = 'google';
+  } else if (twitchAccess) {
+    const accessToken = cleanSessionToken(twitchAccess.accessToken);
+    const refreshToken =
+      twitchAccess.refreshToken === null ? null : cleanSessionToken(twitchAccess.refreshToken);
+    const scopes = parseSessionScopes(twitchAccess.scopes);
+    if (accessToken && (twitchAccess.refreshToken === null || refreshToken) && scopes) {
+      payload.twitch = { accessToken, refreshToken, scopes };
+    }
+  }
   return sealPayload(payload, secret, SESSION_CONTEXT);
 }
 
@@ -264,6 +301,21 @@ export async function openClutchSession(
   const nowSeconds = Math.floor(now / 1000);
   if (record.exp <= nowSeconds) return null;
   if (record.exp > nowSeconds + CLUTCH_SESSION_MAX_AGE_SECONDS + 60) return null;
+  let twitchAccess: ClutchTwitchAccess | undefined;
+  if (record.twitch !== undefined) {
+    if (record.provider === 'google' || !record.twitch || typeof record.twitch !== 'object') {
+      return null;
+    }
+    const rawAccess = record.twitch as Record<string, unknown>;
+    const accessToken = cleanSessionToken(rawAccess.accessToken);
+    const refreshToken =
+      rawAccess.refreshToken === null ? null : cleanSessionToken(rawAccess.refreshToken);
+    const scopes = parseSessionScopes(rawAccess.scopes);
+    if (!accessToken || (rawAccess.refreshToken !== null && !refreshToken) || !scopes) {
+      return null;
+    }
+    twitchAccess = { accessToken, refreshToken, scopes };
+  }
   const openedUser: ClutchAuthUser = {
     id: record.sub,
     login: record.login,
@@ -274,6 +326,7 @@ export async function openClutchSession(
   return {
     user: openedUser,
     expiresAt: record.exp * 1000,
+    ...(twitchAccess ? { twitchAccess } : {}),
   };
 }
 

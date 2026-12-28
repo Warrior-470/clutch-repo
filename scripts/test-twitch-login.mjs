@@ -71,7 +71,12 @@ const {
 const { GET: startLogin } = await import('../app/api/auth/twitch/start/route.ts');
 const { GET: loginCallback } = await import('../app/api/auth/twitch/callback/route.ts');
 const { GET: readSession } = await import('../app/api/auth/session/route.ts');
+const { GET: getFollowedChannels } = await import('../app/api/twitch/followed/route.ts');
 const { POST: logout } = await import('../app/api/auth/logout/route.ts');
+const {
+  TwitchFollowsError,
+  parseTwitchFollowedPage,
+} = await import('../lib/server/twitch-follows.ts');
 const { middleware } = await import('../middleware.ts');
 
 const originalFetch = globalThis.fetch;
@@ -206,7 +211,7 @@ test('authorize URL and redirect URI use Twitch OAuth endpoints', () => {
   assert.equal(url.searchParams.get('client_id'), 'client-id');
   assert.equal(url.searchParams.get('redirect_uri'), 'https://clutch.example/api/auth/twitch/callback');
   assert.equal(url.searchParams.get('response_type'), 'code');
-  assert.equal(url.searchParams.get('scope'), 'user:read:email');
+  assert.equal(url.searchParams.get('scope'), 'user:read:email user:read:follows');
   assert.equal(url.searchParams.get('state'), 'state-value');
   assert.equal(
     buildTwitchRedirectUri(new URL('https://clutch.example/login'), null),
@@ -318,6 +323,11 @@ test('Twitch login start, callback, session, and logout work together', async ()
   assert.match(cleared ?? '', /Max-Age=0/i);
   const opened = await openClutchSession(sessionCookie, 'test-access-password');
   assert.deepEqual(opened?.user, user);
+  assert.deepEqual(opened?.twitchAccess, {
+    accessToken: 'twitch-access-token',
+    refreshToken: 'twitch-refresh-token',
+    scopes: ['user:read:email', 'user:read:follows'],
+  });
 
   const tokenCall = calls.find((call) => call.url === 'https://id.twitch.tv/oauth2/token');
   assert.ok(tokenCall);
@@ -628,6 +638,188 @@ test('Twitch login routes fall back to the synchronous Cloudflare runtime env', 
   const authorize = new URL(res.headers.get('location'));
   assert.equal(authorize.searchParams.get('client_id'), 'sync-client-id');
   assert.ok(responseCookie(res, TWITCH_OAUTH_COOKIE));
+});
+
+test('Twitch followed channel parsing keeps safe fields and pages', () => {
+  const page = parseTwitchFollowedPage({
+    data: [
+      {
+        broadcaster_id: '1001',
+        broadcaster_login: 'Alpha_1',
+        broadcaster_name: 'Alpha',
+        followed_at: '2026-12-01T00:00:00Z',
+      },
+      { broadcaster_id: 'bad id', broadcaster_login: 'bad', broadcaster_name: 'Bad' },
+      { broadcaster_id: '1002', broadcaster_login: 'beta', broadcaster_name: '' },
+    ],
+    pagination: { cursor: 'next-page' },
+  });
+  assert.deepEqual(page, {
+    channels: [
+      {
+        id: '1001',
+        login: 'alpha_1',
+        displayName: 'Alpha',
+        followedAt: '2026-12-01T00:00:00Z',
+      },
+      { id: '1002', login: 'beta', displayName: 'beta', followedAt: null },
+    ],
+    cursor: 'next-page',
+  });
+  assert.throws(
+    () => parseTwitchFollowedPage({ data: 'not-a-list' }),
+    (error) => error instanceof TwitchFollowsError && error.code === 'follows_response',
+  );
+});
+
+test('followed channels route lists channels and refreshes an expired token', async () => {
+  setHostedEnv();
+  const oldCookie = await createClutchSession(user, 'test-access-password', Date.now(), {
+    accessToken: 'expired-token',
+    refreshToken: 'old-refresh',
+    scopes: ['user:read:email', 'user:read:follows'],
+  });
+  const followedCalls = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input);
+    if (url === 'https://id.twitch.tv/oauth2/token') {
+      const body = new URLSearchParams(init.body);
+      assert.equal(body.get('grant_type'), 'refresh_token');
+      assert.equal(body.get('refresh_token'), 'old-refresh');
+      assert.equal(body.get('client_id'), 'twitch-client-id');
+      assert.equal(body.get('client_secret'), 'twitch-client-secret');
+      return Response.json({
+        access_token: 'new-access',
+        refresh_token: 'new-refresh',
+        scope: ['user:read:email', 'user:read:follows'],
+        expires_in: 3600,
+      });
+    }
+    if (url.startsWith('https://api.twitch.tv/helix/channels/followed')) {
+      const parsedUrl = new URL(url);
+      const headers = new Headers(init.headers);
+      followedCalls.push({
+        after: parsedUrl.searchParams.get('after'),
+        userId: parsedUrl.searchParams.get('user_id'),
+        first: parsedUrl.searchParams.get('first'),
+        authorization: headers.get('authorization'),
+        clientId: headers.get('client-id'),
+      });
+      if (headers.get('authorization') === 'Bearer expired-token') {
+        return Response.json({ error: 'Unauthorized' }, { status: 401 });
+      }
+      assert.equal(headers.get('authorization'), 'Bearer new-access');
+      assert.equal(headers.get('client-id'), 'twitch-client-id');
+      if (parsedUrl.searchParams.get('after') === 'next-page') {
+        return Response.json({
+          data: [
+            {
+              broadcaster_id: '2002',
+              broadcaster_login: 'beta',
+              broadcaster_name: 'Beta',
+              followed_at: '2026-12-02T00:00:00Z',
+            },
+          ],
+          pagination: {},
+        });
+      }
+      return Response.json({
+        data: [
+          {
+            broadcaster_id: '2001',
+            broadcaster_login: 'alpha',
+            broadcaster_name: 'Alpha',
+            followed_at: '2026-12-01T00:00:00Z',
+          },
+        ],
+        pagination: { cursor: 'next-page' },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  const response = await getFollowedChannels(
+    new NextRequest('https://clutch.example/api/twitch/followed', {
+      headers: { cookie: `${CLUTCH_SESSION_COOKIE}=${oldCookie}` },
+    }),
+  );
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const body = await response.json();
+  assert.deepEqual(body, {
+    channels: [
+      {
+        id: '2001',
+        login: 'alpha',
+        displayName: 'Alpha',
+        followedAt: '2026-12-01T00:00:00Z',
+      },
+      {
+        id: '2002',
+        login: 'beta',
+        displayName: 'Beta',
+        followedAt: '2026-12-02T00:00:00Z',
+      },
+    ],
+    total: 2,
+  });
+  assert.equal(followedCalls.length, 3);
+  assert.deepEqual(followedCalls[0], {
+    after: null,
+    userId: '12345',
+    first: '100',
+    authorization: 'Bearer expired-token',
+    clientId: 'twitch-client-id',
+  });
+  assert.deepEqual(followedCalls[1], {
+    after: null,
+    userId: '12345',
+    first: '100',
+    authorization: 'Bearer new-access',
+    clientId: 'twitch-client-id',
+  });
+  assert.equal(followedCalls[2].after, 'next-page');
+
+  const updatedCookie = responseCookie(response, CLUTCH_SESSION_COOKIE);
+  assert.ok(updatedCookie);
+  const opened = await openClutchSession(updatedCookie, 'test-access-password');
+  assert.deepEqual(opened?.twitchAccess, {
+    accessToken: 'new-access',
+    refreshToken: 'new-refresh',
+    scopes: ['user:read:email', 'user:read:follows'],
+  });
+});
+
+test('followed channels route asks old Twitch sessions to log in again', async () => {
+  setHostedEnv();
+  const oldCookie = await createClutchSession(user, 'test-access-password');
+  const stale = await getFollowedChannels(
+    new NextRequest('https://clutch.example/api/twitch/followed', {
+      headers: { cookie: `${CLUTCH_SESSION_COOKIE}=${oldCookie}` },
+    }),
+  );
+  assert.equal(stale.status, 401);
+  const staleBody = await stale.json();
+  assert.equal(staleBody.code, 'reconnect_required');
+  assert.match(staleBody.error, /Log in with Twitch again/);
+
+  globalThis.__twitchAuthTestEnv.GOOGLE_LOGIN_CLIENT_ID = 'google-client-id';
+  globalThis.__twitchAuthTestEnv.GOOGLE_LOGIN_CLIENT_SECRET = 'google-client-secret';
+  const googleUser = { ...user, id: 'google-1', login: 'viewer@example.com', provider: 'google' };
+  const googleCookie = await createClutchSession(googleUser, 'test-access-password');
+  const google = await getFollowedChannels(
+    new NextRequest('https://clutch.example/api/twitch/followed', {
+      headers: { cookie: `${CLUTCH_SESSION_COOKIE}=${googleCookie}` },
+    }),
+  );
+  assert.equal(google.status, 403);
+  assert.equal((await google.json()).code, 'not_twitch');
+
+  const anonymous = await getFollowedChannels(
+    new NextRequest('https://clutch.example/api/twitch/followed'),
+  );
+  assert.equal(anonymous.status, 401);
+  assert.equal((await anonymous.json()).code, 'login_required');
 });
 
 test('middleware keeps Basic Auth challenges when Twitch login is not configured', async () => {

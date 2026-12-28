@@ -10,6 +10,7 @@ import MomentsList from './MomentsList';
 import Timeline, { type TimelineClip } from './Timeline';
 import TwitchWatch from './TwitchWatch';
 import TwitchAccount from './TwitchAccount';
+import FollowedChannels from './FollowedChannels';
 import {
   DeleteClipModal,
   ExportModal,
@@ -847,6 +848,7 @@ export default function Studio() {
 
             <div className="topbar-right">
               <TwitchAccount />
+              <FollowedChannels />
               {source.kind === 'upload' && (
                 <button type="button" className="btn btn-ghost btn-sm" onClick={loadDemo}>
                   <RotateCcw size={14} aria-hidden="true" /> Demo stream

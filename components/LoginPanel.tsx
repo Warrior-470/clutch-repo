@@ -158,7 +158,8 @@ export default function LoginPanel({ error, missing = null, reason = null, retur
         )}
 
         <p className="login-foot">
-          Clutch never sees your password. Login only shares your basic profile.
+          Clutch never sees your password. Login shares your basic profile. Twitch login also lets
+          Clutch show the channels you follow.
         </p>
       </main>
     </div>

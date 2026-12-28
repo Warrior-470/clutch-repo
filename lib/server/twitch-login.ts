@@ -3,7 +3,7 @@ import type { ClutchAuthUser } from '@/lib/auth';
 export const TWITCH_AUTHORIZE_URL = 'https://id.twitch.tv/oauth2/authorize';
 export const TWITCH_TOKEN_URL = 'https://id.twitch.tv/oauth2/token';
 export const TWITCH_USERS_URL = 'https://api.twitch.tv/helix/users';
-export const TWITCH_LOGIN_SCOPES = ['user:read:email'] as const;
+export const TWITCH_LOGIN_SCOPES = ['user:read:email', 'user:read:follows'] as const;
 
 const MAX_AVATAR_URL_LENGTH = 512;
 
@@ -95,8 +95,52 @@ export interface ExchangeTwitchCodeInput {
   fetcher?: typeof fetch;
 }
 
-/** Trades a Twitch authorization code for a short-lived access token. */
-export async function exchangeTwitchLoginCode(input: ExchangeTwitchCodeInput): Promise<string> {
+export interface TwitchTokenSet {
+  accessToken: string;
+  refreshToken: string | null;
+  scopes: string[];
+}
+
+function cleanTokenValue(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 512 || /[\u0000-\u0020\u007f]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function parseScopeList(value: unknown): string[] | null {
+  const raw =
+    typeof value === 'string'
+      ? value.split(/\s+/)
+      : Array.isArray(value)
+        ? value
+        : null;
+  if (!raw) return null;
+  const scopes: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const scope = entry.trim();
+    if (!/^[a-z0-9:_-]{1,80}$/.test(scope) || scopes.includes(scope)) continue;
+    scopes.push(scope);
+  }
+  return scopes;
+}
+
+/** Reads the token fields we keep from a Twitch token endpoint reply. */
+export function parseTwitchTokenResponse(payload: unknown): TwitchTokenSet | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const record = payload as Record<string, unknown>;
+  const accessToken = cleanTokenValue(record.access_token);
+  if (!accessToken) return null;
+  return {
+    accessToken,
+    refreshToken: cleanTokenValue(record.refresh_token),
+    scopes: parseScopeList(record.scope ?? record.scopes) ?? [],
+  };
+}
+
+/** Trades a Twitch authorization code for a user access token. */
+export async function exchangeTwitchLoginCode(input: ExchangeTwitchCodeInput): Promise<TwitchTokenSet> {
   const fetcher = input.fetcher ?? fetch;
   const body = new URLSearchParams({
     client_id: input.clientId,
@@ -125,11 +169,56 @@ export async function exchangeTwitchLoginCode(input: ExchangeTwitchCodeInput): P
       tokenErrorCode(response, payload),
     );
   }
-  const accessToken = typeof payload?.access_token === 'string' ? payload.access_token.trim() : '';
-  if (!accessToken) {
+  const tokens = parseTwitchTokenResponse(payload);
+  if (!tokens) {
     throw new TwitchLoginError('Twitch did not return a login token. Try again.', 'token_empty');
   }
-  return accessToken;
+  return tokens;
+}
+
+export interface RefreshTwitchLoginTokenInput {
+  refreshToken: string;
+  clientId: string;
+  clientSecret: string;
+  fetcher?: typeof fetch;
+}
+
+/** Renews a user access token when Twitch returns 401. */
+export async function refreshTwitchLoginToken(
+  input: RefreshTwitchLoginTokenInput,
+): Promise<TwitchTokenSet> {
+  const fetcher = input.fetcher ?? fetch;
+  const body = new URLSearchParams({
+    client_id: input.clientId,
+    client_secret: input.clientSecret,
+    grant_type: 'refresh_token',
+    refresh_token: input.refreshToken,
+  });
+  let response: Response;
+  try {
+    response = await fetcher(TWITCH_TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      },
+      body,
+    });
+  } catch {
+    throw new TwitchLoginError('Could not reach Twitch. Try again.', 'refresh_network');
+  }
+  const payload = await readJsonObject(response);
+  if (!response.ok) {
+    throw new TwitchLoginError(
+      'Twitch did not renew the login. Log in with Twitch again.',
+      'refresh_denied',
+    );
+  }
+  const tokens = parseTwitchTokenResponse(payload);
+  if (!tokens) {
+    throw new TwitchLoginError('Twitch did not return a new login token.', 'refresh_empty');
+  }
+  return tokens;
 }
 
 export function cleanTwitchAvatarUrl(value: unknown): string | null {

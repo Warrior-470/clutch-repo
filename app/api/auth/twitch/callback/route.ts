@@ -10,6 +10,7 @@ import {
 } from '@/lib/auth';
 import { getLoginRuntimes, isSecureAuthRequest } from '@/lib/server/auth';
 import {
+  TWITCH_LOGIN_SCOPES,
   TwitchLoginError,
   buildTwitchRedirectUri,
   exchangeTwitchLoginCode,
@@ -89,14 +90,14 @@ export async function GET(req: NextRequest) {
 
   try {
     const redirectUri = buildTwitchRedirectUri(req.nextUrl, auth.redirectBase);
-    const accessToken = await exchangeTwitchLoginCode({
+    const tokens = await exchangeTwitchLoginCode({
       code,
       redirectUri,
       clientId: auth.clientId,
       clientSecret: auth.clientSecret,
     });
     const user = await fetchTwitchLoginUser({
-      accessToken,
+      accessToken: tokens.accessToken,
       clientId: auth.clientId,
     });
     if (
@@ -107,7 +108,11 @@ export async function GET(req: NextRequest) {
     ) {
       return errorRedirect(req, 'not_allowed');
     }
-    const sessionToken = await createClutchSession(user, auth.sessionSecret);
+    const sessionToken = await createClutchSession(user, auth.sessionSecret, Date.now(), {
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      scopes: tokens.scopes.length > 0 ? tokens.scopes : [...TWITCH_LOGIN_SCOPES],
+    });
     const response = redirectTo(req, savedState.returnTo, true);
     response.cookies.set(CLUTCH_SESSION_COOKIE, sessionToken, {
       httpOnly: true,
