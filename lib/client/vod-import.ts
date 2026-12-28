@@ -16,7 +16,10 @@ import {
   type VodRange,
   type VodVariant,
 } from '@/lib/vod';
+import type { VodPrepStage } from '@/lib/client/ui-state';
 import { MAX_STREAM_LIMIT_LABEL, type AnalysisResult, type UploadResponse } from '@/lib/types';
+
+type VodProgressHandler = (progress: number, stage: VodPrepStage) => void;
 
 export interface VodResolveResult {
   kind: 'twitch-vod' | 'direct';
@@ -282,8 +285,11 @@ async function fetchMapSegment(url: string, signal: AbortSignal): Promise<Uint8A
 async function downloadHlsVod(
   resolved: VodResolveResult,
   signal: AbortSignal,
-  onProgress: (progress: number) => void,
+  onProgress: VodProgressHandler,
 ): Promise<{ blob: Blob; analysis: AnalysisResult }> {
+  // Keep most of the bar for audio reading and assembly after the last segment.
+  const ANALYZE_START = 0.55;
+  const ASSEMBLE_START = 0.95;
   const requestedRange: VodRange | null =
     typeof resolved.startSeconds === 'number' && typeof resolved.lengthSeconds === 'number'
       ? { startSeconds: resolved.startSeconds, lengthSeconds: resolved.lengthSeconds }
@@ -401,7 +407,10 @@ async function downloadHlsVod(
       parts.push(part);
       doneDuration += batch[j].duration;
     }
-    onProgress(Math.min(0.98, totalDuration > 0 ? doneDuration / totalDuration : 1));
+    onProgress(
+      Math.min(0.98, totalDuration > 0 ? doneDuration / totalDuration : 1) * ANALYZE_START,
+      'downloading',
+    );
   }
 
   const { analyzeHostedChunks, buildFmp4Clip, transmuxTsToMp4 } = await import(
@@ -426,6 +435,7 @@ async function downloadHlsVod(
   if (groupParts.length > 0) {
     groups.push({ startSeconds: groupStart, duration: groupDuration, parts: groupParts });
   }
+  onProgress(ANALYZE_START, 'analyzing');
   const analysis = await analyzeHostedChunks(
     groups.map((group) => ({
       startSeconds: group.startSeconds,
@@ -439,8 +449,13 @@ async function downloadHlsVod(
       },
     })),
     totalDuration,
+    (done, total) => {
+      const fraction = total > 0 ? done / total : 1;
+      onProgress(ANALYZE_START + fraction * (ASSEMBLE_START - ANALYZE_START), 'analyzing');
+    },
   );
 
+  onProgress(ASSEMBLE_START, 'assembling');
   let blob: Blob;
   try {
     if (init) {
@@ -456,14 +471,14 @@ async function downloadHlsVod(
   }
   parts.length = 0;
   if (blob.size > MAX_HOSTED_VOD_BYTES) throw new Error(VOD_TOO_LARGE_ERROR);
-  onProgress(1);
+  onProgress(1, 'assembling');
   return { blob, analysis };
 }
 
 async function downloadDirectVod(
   resolved: VodResolveResult,
   signal: AbortSignal,
-  onProgress: (progress: number) => void,
+  onProgress: VodProgressHandler,
 ): Promise<{ blob: Blob }> {
   if (resolved.startSeconds !== undefined || resolved.lengthSeconds !== undefined) {
     throw new Error(
@@ -490,7 +505,7 @@ async function downloadDirectVod(
   const contentType = (response.headers.get('content-type') || '').split(';')[0].trim();
   const fallbackExt = getUploadExtension(resolved.fileName || '') || 'mp4';
   const type = contentType.startsWith('video/') ? contentType : mimeForExtension(fallbackExt);
-  onProgress(0.98);
+  onProgress(0.98, 'downloading');
   return { blob: new Blob([blob], { type }) };
 }
 
@@ -498,7 +513,7 @@ async function downloadDirectVod(
 export async function downloadHostedVod(
   resolved: VodResolveResult,
   signal: AbortSignal,
-  onProgress: (progress: number) => void,
+  onProgress: VodProgressHandler,
 ): Promise<{ blob: Blob; analysis?: AnalysisResult }> {
   if (signal.aborted) throw abortError();
   if (resolved.kind === 'direct' && !resolved.hls) {

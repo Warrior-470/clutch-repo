@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { isWorkersRuntime } from '@/lib/server/runtime';
 import { LiveError, startLiveSession, stopLiveSession } from '@/lib/server/live';
-import { checkLiveUrl, checkTwitchChannel, normalizeLiveWindow } from '@/lib/live';
+import { checkLiveUrl, checkTwitchChannel, LIVE_BUFFER_ENABLED, normalizeLiveWindow } from '@/lib/live';
 import { resolveTwitchPlayback, TwitchError } from '@/lib/server/twitch';
 import {
   isLocalRelayRequest,
@@ -42,7 +42,7 @@ async function startHostedSession(body: Record<string, unknown>): Promise<Respon
     bufferedSeconds: 0,
     ready: false,
     reconnecting: false,
-    autoClip: body.autoClip === true,
+    autoClip: LIVE_BUFFER_ENABLED && body.autoClip === true,
     autoCutting: false,
     windowSeconds,
     autoClips: [],
@@ -118,8 +118,10 @@ export async function POST(req: NextRequest) {
     return startHostedSession(body as Record<string, unknown>);
   }
 
-  // The local Node server can also act as the signed relay for browser-managed live capture.
-  if ((body as { relay?: unknown }).relay === true) {
+  // The local Node server also acts as the signed relay for browser-managed live
+  // capture. While the live buffer is off, every local session uses this
+  // browser-managed on-demand path instead of the server FFmpeg buffer.
+  if ((body as { relay?: unknown }).relay === true || !LIVE_BUFFER_ENABLED) {
     if (!isLocalRelayRequest(req)) {
       return jsonError('This route is only available inside Clutch.', 403);
     }

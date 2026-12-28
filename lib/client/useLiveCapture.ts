@@ -6,6 +6,8 @@ import {
   checkTwitchChannel,
   DEFAULT_LIVE_WINDOW_SECONDS,
   LIVE_AUTO_HISTORY_LIMIT,
+  LIVE_BUFFER_ENABLED,
+  LIVE_CAPTURE_ENABLED,
   LIVE_WINDOW_OPTIONS,
 } from '@/lib/live';
 import type { LiveClipInfo, LiveSessionInfo, Moment, StreamSource } from '@/lib/types';
@@ -186,7 +188,7 @@ export function useLiveCapture({
   // Keep the screen on while hosted browser capture is active. Browsers may
   // release the lock when the page hides, so request it again when visible.
   const activeHostedNeedsWake = Boolean(
-    runtime === 'workers' &&
+    (runtime === 'workers' || !LIVE_BUFFER_ENABLED) &&
       sessions.some((session) => isActiveSession(session) && !session.paused && !session.idle),
   );
   useEffect(() => {
@@ -237,7 +239,7 @@ export function useLiveCapture({
   }, [activeHostedNeedsWake]);
 
   useEffect(() => {
-    if (runtime !== 'workers' || typeof document === 'undefined') return;
+    if ((runtime !== 'workers' && LIVE_BUFFER_ENABLED) || typeof document === 'undefined') return;
     const pauseAll = () => {
       for (const engine of hostedEnginesRef.current.values()) {
         engine.pauseForVisibility();
@@ -347,10 +349,9 @@ export function useLiveCapture({
     [openStoredHostedClip],
   );
 
-  // The hosted preview has no server-side live sessions, so restore saved clips
-  // from this browser after a reload or tab crash.
+  // Browser-managed live capture saves clips in this browser after a reload or tab crash.
   useEffect(() => {
-    if (runtime !== 'workers') return;
+    if (!runtime || (runtime !== 'workers' && LIVE_BUFFER_ENABLED)) return;
     let cancelled = false;
     void (async () => {
       try {
@@ -542,7 +543,7 @@ export function useLiveCapture({
 
   // Restore active live sessions when this page opens on a new tab or device.
   useEffect(() => {
-    if (runtime !== 'node') return;
+    if (!LIVE_CAPTURE_ENABLED || !LIVE_BUFFER_ENABLED || runtime !== 'node') return;
     const controller = new AbortController();
     let cancelled = false;
     void (async () => {
@@ -587,7 +588,7 @@ export function useLiveCapture({
     .join(',');
 
   useEffect(() => {
-    if (!activeKey || runtime !== 'node') return;
+    if (!activeKey || !LIVE_BUFFER_ENABLED || runtime !== 'node') return;
 
     let cancelled = false;
     let busy = false;
@@ -657,8 +658,9 @@ export function useLiveCapture({
       if (!current) return;
       const optimistic: LiveSessionInfo = { ...current, windowSeconds: seconds };
       commitSessions(replaceSession(sessionsRef.current, optimistic));
-      if (runtimeRef.current === 'workers') {
-        hostedEnginesRef.current.get(sessionId)?.setWindow(seconds);
+      const engine = hostedEnginesRef.current.get(sessionId);
+      if (engine) {
+        engine.setWindow(seconds);
         return;
       }
       void setLiveAuto(sessionId, { windowSeconds: seconds })
@@ -685,8 +687,13 @@ export function useLiveCapture({
 
   const startLive = useCallback(
     async (request: StartLiveRequest) => {
+      if (!LIVE_CAPTURE_ENABLED) {
+        setStartError('Live capture is off for now.');
+        return;
+      }
       if (startControllerRef.current) return;
 
+      const autoClip = LIVE_BUFFER_ENABLED && request.autoClip;
       let payload: StartLiveInput;
       if (request.kind === 'twitch') {
         const checked = checkTwitchChannel(request.value);
@@ -694,14 +701,14 @@ export function useLiveCapture({
           setStartError(checked.error);
           return;
         }
-        payload = { twitch: checked.channel, autoClip: request.autoClip, windowSeconds };
+        payload = { twitch: checked.channel, autoClip, windowSeconds };
       } else {
         const checked = checkLiveUrl(request.value);
         if (!checked.ok) {
           setStartError(checked.error);
           return;
         }
-        payload = { url: checked.url, autoClip: request.autoClip, windowSeconds };
+        payload = { url: checked.url, autoClip, windowSeconds };
       }
 
       const controller = new AbortController();
@@ -712,6 +719,7 @@ export function useLiveCapture({
       try {
         const mode = runtimeRef.current ?? (await getRuntimeMode());
         runtimeRef.current = mode;
+        const hostedManaged = mode === 'workers' || !LIVE_BUFFER_ENABLED;
         let localRelayBase: string | null = null;
         let info: LiveSessionInfo;
         if (mode === 'workers') {
@@ -728,18 +736,31 @@ export function useLiveCapture({
           } else {
             info = await startLiveStream(payload, controller.signal);
           }
+        } else if (!LIVE_BUFFER_ENABLED) {
+          // The local Node server runs on-demand capture in the browser too.
+          try {
+            info = await startLocalRelaySession(
+              window.location.origin,
+              payload,
+              controller.signal,
+            );
+          } catch (error) {
+            if (controller.signal.aborted || isAbortError(error)) throw error;
+            if (!(error instanceof LocalRelayUnavailableError)) throw error;
+            info = await startLiveStream(payload, controller.signal);
+          }
         } else {
           info = await startLiveStream(payload, controller.signal);
         }
         if (controller.signal.aborted) {
-          if (mode !== 'workers') void stopLiveStream(info.id).catch(() => {});
+          if (!hostedManaged) void stopLiveStream(info.id).catch(() => {});
           return;
         }
         if (!mountedRef.current) {
-          if (mode !== 'workers') void stopLiveStream(info.id).catch(() => {});
+          if (!hostedManaged) void stopLiveStream(info.id).catch(() => {});
           return;
         }
-        if (mode === 'workers') {
+        if (hostedManaged) {
           if (!info.playbackUrl) throw new Error('The live stream did not return a playback URL.');
           const sessionId = info.id;
           const engine = new HostedLiveSession(
@@ -809,7 +830,9 @@ export function useLiveCapture({
           onToast(
             hidden
               ? 'Live stream connected. Capture is paused while this tab is hidden.'
-              : 'Live stream connected. Buffer is filling.',
+              : LIVE_BUFFER_ENABLED
+                ? 'Live stream connected. Buffer is filling.'
+                : 'Live stream connected. Press Capture for the latest window.',
           );
           return;
         }
@@ -867,6 +890,7 @@ export function useLiveCapture({
 
   const toggleAutoClip = useCallback(
     async (id: string) => {
+      if (!LIVE_BUFFER_ENABLED) return;
       const current = sessionsRef.current.find((session) => session.id === id);
       if (!current || autoToggleIdsRef.current.has(id)) return;
       autoToggleIdsRef.current.add(id);
@@ -919,9 +943,9 @@ export function useLiveCapture({
       markStopping(id, true);
       autoQueueRef.current = autoQueueRef.current.filter((item) => item.sessionId !== id);
       try {
-        if (runtimeRef.current === 'workers') {
-          const engine = hostedEnginesRef.current.get(id);
-          engine?.stop();
+        const engine = hostedEnginesRef.current.get(id);
+        if (engine) {
+          engine.stop();
           hostedEnginesRef.current.delete(id);
           retireSessionHostedClips(id);
         } else {
@@ -946,11 +970,14 @@ export function useLiveCapture({
 
   const resumeLive = useCallback(
     (id: string) => {
-      if (runtimeRef.current !== 'workers') return;
       const engine = hostedEnginesRef.current.get(id);
       if (!engine) return;
       engine.resume();
-      onToast('Live capture resumed. Buffer is filling.');
+      onToast(
+        LIVE_BUFFER_ENABLED
+          ? 'Live capture resumed. Buffer is filling.'
+          : 'Live capture resumed. Press Capture for the latest window.',
+      );
     },
     [onToast],
   );
@@ -970,10 +997,10 @@ export function useLiveCapture({
 
       markCapturing(id, true);
       const seconds = current.windowSeconds ?? windowSeconds;
-      if (runtimeRef.current === 'workers') {
+      const hostedEngine = hostedEnginesRef.current.get(id);
+      if (hostedEngine) {
         try {
-          const engine = hostedEnginesRef.current.get(id);
-          if (!engine) throw new Error('This live session has ended. Start the live stream again.');
+          const engine = hostedEngine;
           const result = await engine.capture(seconds);
           if (!mountedRef.current || hostedEnginesRef.current.get(id) !== engine) {
             URL.revokeObjectURL(result.videoUrl);

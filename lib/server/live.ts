@@ -11,6 +11,7 @@ import {
   LIVE_AUTO_FALLBACK_SECONDS,
   LIVE_AUTO_MAX_CLIPS,
   LIVE_AUTO_SPIKE_DB,
+  LIVE_BUFFER_ENABLED,
   LIVE_BUFFER_KEEP_SECONDS,
   LIVE_MAX_CAPTURE_SECONDS,
   LIVE_MAX_SESSIONS,
@@ -629,6 +630,9 @@ export interface StartLiveInput {
 }
 
 export async function startLiveSession(input: StartLiveInput): Promise<LiveSessionInfo> {
+  if (!LIVE_BUFFER_ENABLED) {
+    throw new LiveError(409, 'The live buffer is off. Live capture runs in the browser without a server buffer.');
+  }
   const wantsTwitch =
     input.twitch !== undefined && input.twitch !== null && String(input.twitch).trim() !== '';
 
@@ -763,6 +767,10 @@ export async function getLiveSessionInfo(id: string): Promise<LiveSessionInfo | 
 /** Returns all open live sessions so a page or device can resume them. */
 export async function getActiveLiveSessionsInfo(): Promise<LiveSessionInfo[]> {
   const sessions = [...store().sessions.values()];
+  if (!LIVE_BUFFER_ENABLED) {
+    await Promise.all(sessions.map((session) => stopSession(session)));
+    return [];
+  }
   const active: LiveSessionInfo[] = [];
   for (const session of sessions) {
     if (session.stopping) continue;
@@ -998,7 +1006,7 @@ function measureLoudness(file: string): Promise<number | null> {
  */
 async function tickAutoClip(session: LiveSession): Promise<void> {
   const auto = session.auto;
-  if (!auto.enabled || auto.sampling || session.busy || session.stopping) return;
+  if (!LIVE_BUFFER_ENABLED || !auto.enabled || auto.sampling || session.busy || session.stopping) return;
   if (session.status !== 'live') return;
   const now = Date.now();
   if (now - auto.lastSampleAt < AUTO_TICK_MS - 300) return;
@@ -1092,6 +1100,13 @@ export async function setLiveAuto(
     throw new LiveError(404, 'This live session has ended. Start the live stream again.');
   }
   session.lastSeenAt = Date.now();
+  if (!LIVE_BUFFER_ENABLED) {
+    session.auto.enabled = false;
+    if (options.windowSeconds !== undefined) {
+      session.auto.windowSeconds = normalizeLiveWindow(options.windowSeconds);
+    }
+    return buildInfo(session);
+  }
   if (typeof options.enabled === 'boolean') {
     const wasEnabled = session.auto.enabled;
     session.auto.enabled = options.enabled;

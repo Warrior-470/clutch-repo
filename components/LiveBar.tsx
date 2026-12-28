@@ -5,6 +5,7 @@ import { CircleAlert, LoaderCircle, Radio, Scissors, Sparkles, Square } from 'lu
 import { formatTime } from '@/lib/captions';
 import {
   formatLiveWindow,
+  LIVE_BUFFER_ENABLED,
   LIVE_MIN_CAPTURE_SECONDS,
   LIVE_WINDOW_OPTIONS,
 } from '@/lib/live';
@@ -122,9 +123,11 @@ export default function LiveBar({
           {(failed || paused) && <CircleAlert size={13} aria-hidden="true" />}
           <span>{statusCopy(session, capturing)}</span>
         </div>
-        <div className="live-buffer-track" aria-hidden="true">
-          <span style={progressStyle} />
-        </div>
+        {LIVE_BUFFER_ENABLED && (
+          <div className="live-buffer-track" aria-hidden="true">
+            <span style={progressStyle} />
+          </div>
+        )}
       </div>
 
       <div className="live-bar-window">
@@ -150,23 +153,25 @@ export default function LiveBar({
       </div>
 
       <div className="live-bar-actions">
-        <button
-          type="button"
-          className={`btn btn-ghost live-auto-btn${autoOn || autoCutting ? ' is-active' : ''}`}
-          onClick={onToggleAuto}
-          disabled={capturing || stopping || failed || paused}
-          aria-pressed={autoOn}
-          aria-busy={autoCutting || undefined}
-          title="Let Clutch cut clips while the stream runs"
-        >
-          {autoCutting ? (
-            <LoaderCircle size={15} className="spin" aria-hidden="true" />
-          ) : (
-            <Sparkles size={15} aria-hidden="true" />
-          )}
-          <span>Auto-clip</span>
-          <i className="live-auto-dot" aria-hidden="true" />
-        </button>
+        {LIVE_BUFFER_ENABLED && (
+          <button
+            type="button"
+            className={`btn btn-ghost live-auto-btn${autoOn || autoCutting ? ' is-active' : ''}`}
+            onClick={onToggleAuto}
+            disabled={capturing || stopping || failed || paused}
+            aria-pressed={autoOn}
+            aria-busy={autoCutting || undefined}
+            title="Let Clutch cut clips while the stream runs"
+          >
+            {autoCutting ? (
+              <LoaderCircle size={15} className="spin" aria-hidden="true" />
+            ) : (
+              <Sparkles size={15} aria-hidden="true" />
+            )}
+            <span>Auto-clip</span>
+            <i className="live-auto-dot" aria-hidden="true" />
+          </button>
+        )}
         {paused ? (
           <button
             type="button"

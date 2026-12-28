@@ -146,15 +146,36 @@ export async function analyzeUpload(uploadId: string, signal: AbortSignal): Prom
   return data;
 }
 
-/** Re-uploads a saved browser copy under the same upload id after the server copy is gone. */
-async function restoreServerUpload(uploadId: string): Promise<boolean> {
+/**
+ * Re-uploads a saved browser copy under the same upload id after the server copy
+ * is gone. Local live clips with the buffer off are saved in hosted clip storage
+ * instead of the upload store, so check there too.
+ */
+async function restoreServerUpload(uploadId: string, videoUrl?: string): Promise<boolean> {
   const { getSavedUpload } = await import('@/lib/client/upload-store');
-  const record = await getSavedUpload(uploadId);
-  if (!record) return false;
-  const ext = getUploadExtension('', record.blob.type) || 'mp4';
-  const fileName = `${record.title || 'stream'}.${ext}`;
-  const file = new File([record.blob], fileName, {
-    type: record.blob.type || mimeForExtension(ext),
+  let record: { title: string; blob: Blob } | null = await getSavedUpload(uploadId);
+  if (!record) {
+    const { getSavedHostedClip } = await import('@/lib/client/hosted-clip-store');
+    record = await getSavedHostedClip(uploadId);
+  }
+  let title = record?.title || 'stream';
+  let blob = record?.blob ?? null;
+  if (!blob && videoUrl?.startsWith('blob:')) {
+    try {
+      const response = await fetch(videoUrl);
+      if (response.ok) {
+        blob = await response.blob();
+        title = 'live clip';
+      }
+    } catch {
+      // Report the missing upload when the in-memory clip cannot be read either.
+    }
+  }
+  if (!blob || blob.size === 0) return false;
+  const ext = getUploadExtension('', blob.type) || 'mp4';
+  const fileName = `${title}.${ext}`;
+  const file = new File([blob], fileName, {
+    type: blob.type || mimeForExtension(ext),
   });
   await uploadStream(file, {
     uploadId,
@@ -182,7 +203,7 @@ export async function renderClip(request: ExportRequest): Promise<{ blob: Blob; 
   }
   let response = await fetchExport(request);
   if (response.status === 404 && request.sourceKind === 'upload' && request.uploadId) {
-    const restored = await restoreServerUpload(request.uploadId);
+    const restored = await restoreServerUpload(request.uploadId, request.videoUrl);
     if (restored) response = await fetchExport(request);
   }
   if (!response.ok) {

@@ -1,5 +1,9 @@
 import { MIN_CLIP_SECONDS } from './types';
 
+/** Live capture is on, but the rolling live buffer and auto-clip stay off for now. */
+export const LIVE_CAPTURE_ENABLED = true;
+export const LIVE_BUFFER_ENABLED = false;
+
 export const LIVE_WINDOW_OPTIONS = [15, 30, 45, 60, 90, 120] as const;
 export const DEFAULT_LIVE_WINDOW_SECONDS = 30;
 export const LIVE_MAX_SESSIONS = 3;

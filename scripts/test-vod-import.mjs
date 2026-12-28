@@ -37,7 +37,7 @@ const {
   MAX_HOSTED_VOD_MB,
 } = await import('../lib/upload.ts');
 const { normalizeVodRange, parseVodVariants, pickVodVariant } = await import('../lib/vod.ts');
-const { buildFmp4Clip } = await import('../lib/client/browser-media.ts');
+const { analyzeHostedChunks, buildFmp4Clip } = await import('../lib/client/browser-media.ts');
 
 const MASTER_PLAYLIST = `#EXTM3U
 #EXT-X-STREAM-INF:BANDWIDTH=7896000,RESOLUTION=1920x1080,VIDEO="chunked"
@@ -142,6 +142,28 @@ function scanMp4(bytes, start, end) {
   }
   return boxes;
 }
+
+test('long VOD analysis reports progress for every chunk', async () => {
+  const updates = [];
+  const analysis = await analyzeHostedChunks(
+    [1, 2, 3].map((index) => ({
+      startSeconds: (index - 1) * 20,
+      duration: 20,
+      load: async () => {
+        throw new Error('unreadable chunk');
+      },
+    })),
+    60,
+    (done, total) => updates.push([done, total]),
+  );
+  assert.deepEqual(updates, [
+    [1, 3],
+    [2, 3],
+    [3, 3],
+  ]);
+  assert.equal(analysis.duration, 60);
+  assert.ok(analysis.moments.length >= 1);
+});
 
 test('a 4-hour VOD assembles with 64-bit MP4 durations', async () => {
   const timescale = 1_000_000;

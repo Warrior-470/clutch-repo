@@ -319,20 +319,26 @@ export function useStreamImport({
             fileName: displayName,
             local: true,
             vod: true,
+            stage: 'downloading',
           });
           const { downloadHostedVod } = await import('@/lib/client/vod-import');
-          const downloaded = await downloadHostedVod(resolved, controller.signal, (progress) => {
-            if (controllerRef.current === controller && !controller.signal.aborted) {
-              setUploadState((previous) =>
-                previous.phase === 'uploading'
-                  ? {
-                      ...previous,
-                      progress: Math.max(0.02, Math.min(0.95, 0.02 + progress * 0.93)),
-                    }
-                  : previous,
-              );
-            }
-          });
+          const downloaded = await downloadHostedVod(
+            resolved,
+            controller.signal,
+            (progress, stage) => {
+              if (controllerRef.current === controller && !controller.signal.aborted) {
+                setUploadState((previous) =>
+                  previous.phase === 'uploading'
+                    ? {
+                        ...previous,
+                        progress: Math.max(0.02, Math.min(0.99, 0.02 + progress * 0.93)),
+                        stage,
+                      }
+                    : previous,
+                );
+              }
+            },
+          );
           if (controller.signal.aborted) return;
           const { blob, analysis: streamAnalysis } = downloaded;
           setUploadState({
@@ -341,6 +347,7 @@ export function useStreamImport({
             fileName: displayName,
             local: true,
             vod: true,
+            stage: 'assembling',
           });
           const { analyzeHostedClip, readBrowserVideoDuration } = await import(
             '@/lib/client/browser-media'

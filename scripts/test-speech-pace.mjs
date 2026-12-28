@@ -107,6 +107,85 @@ test('a 429 waits for Retry-After, retries, and keeps the captions', async () =>
   assert.equal(result.words?.length, 1);
 });
 
+test('a temporary 502 is retried and a 4-hour VOD keeps all captions', async () => {
+  const clock = fakeClock();
+  const starts = [];
+  let failedOnce = false;
+  const fetchImpl = async () => {
+    starts.push(clock.now());
+    const windowStart = Math.floor(clock.now() / 60_000) * 60_000;
+    const count = starts.filter((at) => Math.floor(at / 60_000) * 60_000 === windowStart).length;
+    if (count > 10) {
+      return new Response(JSON.stringify({ error: 'Too many transcription requests. Wait a minute and try again.' }), {
+        status: 429,
+        headers: { 'Retry-After': '60' },
+      });
+    }
+    if (!failedOnce && starts.length === 8) {
+      failedOnce = true;
+      return new Response(
+        JSON.stringify({ error: 'Deepgram could not transcribe this audio (status 520).' }),
+        { status: 502 },
+      );
+    }
+    clock.advance(2000);
+    return Response.json({ configured: true, words: [oneWord('chunk')] });
+  };
+  const client = createSpeechClient({ fetchImpl, now: clock.now, sleep: clock.sleep });
+  const words = [];
+  for (let index = 0; index < 24; index += 1) {
+    const result = await client.transcribe(new Uint8Array([1, 2, 3]));
+    words.push(...(result.words ?? []));
+  }
+  assert.equal(words.length, 24, 'every chunk must keep its captions after one 502');
+  assert.equal(starts.length, 25, 'the failed chunk should retry once');
+});
+
+test('a temporary 502 retries with backoff and returns the captions', async () => {
+  const clock = fakeClock();
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) {
+      return new Response(
+        JSON.stringify({ error: 'Deepgram could not transcribe this audio (status 520).' }),
+        { status: 502 },
+      );
+    }
+    return Response.json({ configured: true, words: [oneWord('kept')] });
+  };
+  const client = createSpeechClient({
+    fetchImpl,
+    now: clock.now,
+    sleep: clock.sleep,
+    minIntervalMs: 0,
+  });
+  const result = await client.transcribe(new Uint8Array([1, 2, 3]));
+  assert.equal(calls, 2);
+  assert.deepEqual(clock.waits, [2_000]);
+  assert.equal(result.words?.length, 1);
+});
+
+test('a caller gets a clear error after repeated 502 responses', async () => {
+  const clock = fakeClock();
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    return new Response(
+      JSON.stringify({ error: 'Deepgram could not transcribe this audio (status 520).' }),
+      { status: 502 },
+    );
+  };
+  const client = createSpeechClient({
+    fetchImpl,
+    now: clock.now,
+    sleep: clock.sleep,
+    minIntervalMs: 0,
+  });
+  await assert.rejects(client.transcribe(new Uint8Array([1, 2, 3])), /status 520/);
+  assert.equal(calls, SPEECH_MAX_ATTEMPTS);
+});
+
 test('a caller gets a clear error after repeated 429 responses', async () => {
   const clock = fakeClock();
   let calls = 0;

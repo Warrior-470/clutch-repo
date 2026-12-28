@@ -11,7 +11,7 @@ import {
 } from 'react';
 import { Check, CircleAlert, Download, Film, Link2, LoaderCircle, Radio, Search, Trash2, Upload, X } from 'lucide-react';
 import { formatBytes, formatSeconds, formatTime } from '@/lib/captions';
-import { formatLiveWindow, LIVE_WINDOW_OPTIONS } from '@/lib/live';
+import { formatLiveWindow, LIVE_BUFFER_ENABLED, LIVE_WINDOW_OPTIONS } from '@/lib/live';
 import {
   MAX_BROWSER_UPLOAD_MB,
   UPLOAD_FORMAT_ERROR,
@@ -160,6 +160,7 @@ export function UploadModal({ state, onClose, onRetry }: UploadModalProps) {
   const percent = Math.round(state.progress * 100);
   const local = Boolean(state.local);
   const vod = Boolean(state.vod);
+  const stage = state.stage;
   const indeterminate = uploading && vod && state.progress <= 0;
   const limitHint = vod
     ? local
@@ -225,7 +226,11 @@ export function UploadModal({ state, onClose, onRetry }: UploadModalProps) {
             {uploading
               ? vod
                 ? local
-                  ? 'Fetching your VOD in the browser.'
+                  ? stage === 'analyzing'
+                    ? 'Reading your VOD audio.'
+                    : stage === 'assembling'
+                      ? 'Building your VOD video.'
+                      : 'Fetching your VOD in the browser.'
                   : 'Fetching your VOD.'
                 : local
                   ? 'Reading your file.'
@@ -236,7 +241,11 @@ export function UploadModal({ state, onClose, onRetry }: UploadModalProps) {
             {uploading
               ? vod
                 ? local
-                  ? 'Keep this tab open while Clutch downloads the VOD and prepares it in this browser. Long VODs can take a moment.'
+                  ? stage === 'analyzing'
+                    ? 'Keep this tab open while Clutch reads the VOD audio and finds the good parts. Long VODs can take a few minutes.'
+                    : stage === 'assembling'
+                      ? 'Keep this tab open while Clutch joins the VOD into one video. Long VODs can take a moment.'
+                      : 'Keep this tab open while Clutch downloads the VOD and prepares it in this browser. Long VODs can take a moment.'
                   : 'Keep this tab open while Clutch downloads the VOD and reads it. Long VODs can take a moment.'
                 : local
                   ? 'Keep this tab open while Clutch reads the file. It stays in this browser for next time.'
@@ -262,9 +271,13 @@ export function UploadModal({ state, onClose, onRetry }: UploadModalProps) {
               <span>
                 {uploading
                   ? vod
-                    ? percent > 0 && !indeterminate
-                      ? `Downloading VOD ${percent}%`
-                      : 'Downloading VOD…'
+                    ? stage === 'analyzing'
+                      ? `Reading VOD audio ${percent}%`
+                      : stage === 'assembling'
+                        ? 'Building VOD video…'
+                        : percent > 0 && !indeterminate
+                          ? `Downloading VOD ${percent}%`
+                          : 'Downloading VOD…'
                     : local
                       ? `Reading file ${percent}%`
                       : `Uploading ${percent}%`
@@ -310,13 +323,13 @@ export function LiveModal({
 }: LiveModalProps) {
   const [mode, setMode] = useState<'twitch' | 'url'>('twitch');
   const [url, setUrl] = useState('');
-  const [autoClip, setAutoClip] = useState(true);
+  const [autoClip, setAutoClip] = useState(LIVE_BUFFER_ENABLED);
 
   useEffect(() => {
     if (open) {
       setMode('twitch');
       setUrl('');
-      setAutoClip(true);
+      setAutoClip(LIVE_BUFFER_ENABLED);
     }
   }, [open]);
 
@@ -325,7 +338,7 @@ export function LiveModal({
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (connecting || !url.trim()) return;
-    onStart({ kind: mode, value: url, autoClip });
+    onStart({ kind: mode, value: url, autoClip: LIVE_BUFFER_ENABLED && autoClip });
   };
 
   const switchToStreamUrl = () => {
@@ -365,8 +378,12 @@ export function LiveModal({
       </h2>
       <p className="modal-copy">
         {mode === 'twitch'
-          ? 'Enter a Twitch channel. The stream plays inside Clutch, and Clutch cuts clips while it keeps running.'
-          : 'Paste a live stream URL. Clutch keeps the last few seconds ready, so you can cut a vertical clip the moment something happens. The stream keeps running.'}
+          ? LIVE_BUFFER_ENABLED
+            ? 'Enter a Twitch channel. The stream plays inside Clutch, and Clutch cuts clips while it keeps running.'
+            : 'Enter a Twitch channel. The stream plays inside Clutch. Press Capture to clip the latest seconds when something happens.'
+          : LIVE_BUFFER_ENABLED
+            ? 'Paste a live stream URL. Clutch keeps the last few seconds ready, so you can cut a vertical clip the moment something happens. The stream keeps running.'
+            : 'Paste a live stream URL. Clutch cuts a clip when you press Capture. No live buffer runs in the background.'}
       </p>
 
       <form className="live-form" onSubmit={handleSubmit}>
@@ -417,25 +434,27 @@ export function LiveModal({
           </p>
         </div>
 
-        <div className="live-auto-row">
-          <div className="live-window-copy">
-            <span className="field-label">Auto-clip while I watch</span>
-            <span className="live-help">
-              Clutch cuts a clip by itself when the stream gets loud, and at least every 40 seconds. Longer windows wait longer between cuts.
-            </span>
+        {LIVE_BUFFER_ENABLED && (
+          <div className="live-auto-row">
+            <div className="live-window-copy">
+              <span className="field-label">Auto-clip while I watch</span>
+              <span className="live-help">
+                Clutch cuts a clip by itself when the stream gets loud, and at least every 40 seconds. Longer windows wait longer between cuts.
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoClip}
+              aria-label="Auto-clip while I watch"
+              className={`switch${autoClip ? ' is-on' : ''}`}
+              disabled={connecting}
+              onClick={() => setAutoClip((previous) => !previous)}
+            >
+              <span aria-hidden="true" />
+            </button>
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={autoClip}
-            aria-label="Auto-clip while I watch"
-            className={`switch${autoClip ? ' is-on' : ''}`}
-            disabled={connecting}
-            onClick={() => setAutoClip((previous) => !previous)}
-          >
-            <span aria-hidden="true" />
-          </button>
-        </div>
+        )}
 
         <div className="live-window-row">
           <div className="live-window-copy">

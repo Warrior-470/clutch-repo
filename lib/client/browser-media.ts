@@ -968,6 +968,7 @@ export interface HostedAudioChunk {
 export async function analyzeHostedChunks(
   chunks: HostedAudioChunk[],
   fallbackDuration: number,
+  onProgress?: (done: number, total: number) => void,
 ): Promise<AnalysisResult> {
   const duration = Math.max(1, fallbackDuration);
   const step = Math.max(0.5, duration / 600);
@@ -979,7 +980,8 @@ export async function analyzeHostedChunks(
   let notice: string | undefined;
   let speechOff = false;
 
-  for (const chunk of chunks) {
+  for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
+    const chunk = chunks[chunkIndex];
     let decoded: AudioBuffer | null = null;
     try {
       const blob = await chunk.load();
@@ -987,7 +989,10 @@ export async function analyzeHostedChunks(
     } catch {
       decoded = null;
     }
-    if (!decoded || decoded.length < 16) continue;
+    if (!decoded || decoded.length < 16) {
+      onProgress?.(chunkIndex + 1, chunks.length);
+      continue;
+    }
     anyDecoded = true;
     const channels: Float32Array[] = [];
     for (let c = 0; c < decoded.numberOfChannels; c++) channels.push(decoded.getChannelData(c));
@@ -1033,6 +1038,7 @@ export async function analyzeHostedChunks(
       }
     }
     decoded = null;
+    onProgress?.(chunkIndex + 1, chunks.length);
   }
 
   let energyData: { energy: number[]; step: number };

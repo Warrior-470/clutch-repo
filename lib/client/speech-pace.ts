@@ -5,13 +5,26 @@ import type { WordTimestamp } from '@/lib/types';
 /**
  * Paces speech-to-text requests so a 4-hour VOD stays under the preview's
  * per-caller limit (10 requests per minute). Retries a 429 after the wait the
- * server asks for, so a long VOD does not lose captions partway through.
+ * server asks for, and retries temporary 502/503/504 replies with backoff, so a
+ * long VOD does not lose captions partway through.
  */
 const SPEECH_MIN_INTERVAL_MS = 6500;
 export const SPEECH_MAX_ATTEMPTS = 6;
 const SPEECH_RETRY_AFTER_MS = 60_000;
 const SPEECH_MAX_WAIT_MS = 120_000;
 const SPEECH_TIMEOUT_MS = 240_000;
+const SPEECH_TEMPORARY_RETRY_MS = 2_000;
+const SPEECH_TEMPORARY_MAX_WAIT_MS = 30_000;
+const SPEECH_TEMPORARY_STATUSES = new Set([502, 503, 504]);
+
+function temporaryRetryMs(attempt: number, response: Response, now: number): number {
+  const asked = retryAfterMs(response.headers.get('retry-after'), now);
+  if (asked !== null) return asked;
+  return Math.min(
+    SPEECH_TEMPORARY_RETRY_MS * 2 ** (attempt - 1),
+    SPEECH_TEMPORARY_MAX_WAIT_MS,
+  );
+}
 
 interface SpeechWordsPayload {
   words?: WordTimestamp[];
@@ -113,6 +126,13 @@ export function createSpeechClient(options: SpeechClientOptions = {}) {
         const waitMs =
           retryAfterMs(response.headers.get('retry-after'), now()) ?? SPEECH_RETRY_AFTER_MS;
         await sleep(waitMs, signal);
+        continue;
+      }
+      if (SPEECH_TEMPORARY_STATUSES.has(response.status)) {
+        if (attempt >= maxAttempts) {
+          throw new Error(payload.error || `Speech-to-text failed (status ${response.status}).`);
+        }
+        await sleep(temporaryRetryMs(attempt, response, now()), signal);
         continue;
       }
       if (!response.ok) {

@@ -30,7 +30,7 @@ import {
 } from '@/lib/client/clip-edits';
 import { demoMoments, demoSource, loadDemoVideoUrl } from '@/lib/demo';
 import { clampNumber, formatClipLength, formatTime } from '@/lib/captions';
-import { LIVE_AUTO_HISTORY_LIMIT, LIVE_MAX_SESSIONS } from '@/lib/live';
+import { LIVE_AUTO_HISTORY_LIMIT, LIVE_CAPTURE_ENABLED, LIVE_MAX_SESSIONS } from '@/lib/live';
 import {
   MAX_CLIP_SECONDS,
   MIN_CLIP_SECONDS,
@@ -683,6 +683,7 @@ export default function Studio() {
   };
 
   const openLiveModal = useCallback(() => {
+    if (!LIVE_CAPTURE_ENABLED) return;
     const active = document.activeElement;
     modalOpenerRef.current =
       active instanceof HTMLElement && active !== document.body ? active : importButtonRef.current;
@@ -851,23 +852,25 @@ export default function Studio() {
                   <RotateCcw size={14} aria-hidden="true" /> Demo stream
                 </button>
               )}
-              <button
-                type="button"
-                className="btn btn-ghost live-open-btn"
-                onClick={openLiveModal}
-                disabled={liveSessions.length >= LIVE_MAX_SESSIONS}
-                aria-label={liveSessions.length > 0 ? 'Add live stream' : 'Go live'}
-                title={
-                  liveSessions.length >= LIVE_MAX_SESSIONS
-                    ? 'Stop a live stream before adding another.'
-                    : undefined
-                }
-              >
-                <Radio size={16} aria-hidden="true" />
-                <span className="live-open-label">
-                  {liveSessions.length > 0 ? 'Add stream' : 'Go live'}
-                </span>
-              </button>
+              {LIVE_CAPTURE_ENABLED && (
+                <button
+                  type="button"
+                  className="btn btn-ghost live-open-btn"
+                  onClick={openLiveModal}
+                  disabled={liveSessions.length >= LIVE_MAX_SESSIONS}
+                  aria-label={liveSessions.length > 0 ? 'Add live stream' : 'Go live'}
+                  title={
+                    liveSessions.length >= LIVE_MAX_SESSIONS
+                      ? 'Stop a live stream before adding another.'
+                      : undefined
+                  }
+                >
+                  <Radio size={16} aria-hidden="true" />
+                  <span className="live-open-label">
+                    {liveSessions.length > 0 ? 'Add stream' : 'Go live'}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-ghost"
@@ -1150,7 +1153,7 @@ export default function Studio() {
       />
       <ExportModal state={exportState} onClose={closeExportModal} onRetry={retryExport} />
       <LiveModal
-        open={liveModalOpen}
+        open={LIVE_CAPTURE_ENABLED && liveModalOpen}
         connecting={liveStarting}
         error={liveStartError}
         windowSeconds={liveWindowSeconds}

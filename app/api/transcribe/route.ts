@@ -17,10 +17,10 @@ function jsonError(message: string, status: number): Response {
 
 /**
  * Transcribes a short WAV file sent by the browser. The hosted preview uses
- * this route for live clips because it cannot extract audio on the server.
+ * this route for live clips, and the local server uses it for browser-managed
+ * on-demand live capture while the live buffer is off.
  */
 export async function POST(req: NextRequest) {
-  if (!isWorkersRuntime()) return jsonError('This route is only for the hosted preview.', 404);
   if (!isSameOriginRequest(req)) return jsonError('This route is only available inside Clutch.', 403);
   const key = getDeepgramApiKey();
   if (!key) {
@@ -31,7 +31,7 @@ export async function POST(req: NextRequest) {
         'Speech-to-text is not connected, so this clip has loudness-ranked moments without captions.',
     });
   }
-  if (!(await allowTranscribeRequest(req))) {
+  if (isWorkersRuntime() && !(await allowTranscribeRequest(req))) {
     return Response.json(
       { error: 'Too many transcription requests. Wait a minute and try again.' },
       { status: 429, headers: { 'Retry-After': '60' } },
