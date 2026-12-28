@@ -1,0 +1,15 @@
+node_modules
+.next
+.data
+.git
+.open-next
+.wrangler
+freebuff-sites-build
+freebuff.open-next.config.ts
+freebuff.wrangler.jsonc
+screenshots
+cache
+tsconfig.tsbuildinfo
+*.log
+.env
+.env.*

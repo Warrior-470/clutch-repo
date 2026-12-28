@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: clutch
+    runtime: docker
+    plan: standard
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: 10000
+      - key: CLUTCH_ACCESS_USER
+        value: clutch
+      - key: CLUTCH_ACCESS_PASSWORD
+        sync: false
+      - key: CLUTCH_REQUIRE_AUTH
+        value: "1"
+    disk:
+      name: clutch-data
+      mountPath: /app/.data
+      sizeGB: 10
