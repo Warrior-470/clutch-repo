@@ -76,6 +76,7 @@ const { POST: logout } = await import('../app/api/auth/logout/route.ts');
 const {
   TwitchFollowsError,
   parseTwitchFollowedPage,
+  parseTwitchFollowedStreamPage,
 } = await import('../lib/server/twitch-follows.ts');
 const { middleware } = await import('../middleware.ts');
 
@@ -672,7 +673,7 @@ test('Twitch followed channel parsing keeps safe fields and pages', () => {
   );
 });
 
-test('followed channels route lists channels and refreshes an expired token', async () => {
+test('followed channels route lists live and offline channels and refreshes an expired token', async () => {
   setHostedEnv();
   const oldCookie = await createClutchSession(user, 'test-access-password', Date.now(), {
     accessToken: 'expired-token',
@@ -680,6 +681,8 @@ test('followed channels route lists channels and refreshes an expired token', as
     scopes: ['user:read:email', 'user:read:follows'],
   });
   const followedCalls = [];
+  const streamCalls = [];
+  let avatarCall = null;
   globalThis.fetch = async (input, init = {}) => {
     const url = String(input);
     if (url === 'https://id.twitch.tv/oauth2/token') {
@@ -693,6 +696,50 @@ test('followed channels route lists channels and refreshes an expired token', as
         refresh_token: 'new-refresh',
         scope: ['user:read:email', 'user:read:follows'],
         expires_in: 3600,
+      });
+    }
+    if (url.startsWith('https://api.twitch.tv/helix/users')) {
+      const parsedUrl = new URL(url);
+      avatarCall = {
+        ids: parsedUrl.searchParams.getAll('id'),
+        authorization: new Headers(init.headers).get('authorization'),
+      };
+      return Response.json({
+        data: [
+          { id: '2001', profile_image_url: 'https://static-cdn.jtvnw.net/alpha.png' },
+          { id: '2002', profile_image_url: 'https://static-cdn.jtvnw.net/beta.png' },
+        ],
+      });
+    }
+    if (url.startsWith('https://api.twitch.tv/helix/streams/followed')) {
+      const parsedUrl = new URL(url);
+      const headers = new Headers(init.headers);
+      streamCalls.push({
+        after: parsedUrl.searchParams.get('after'),
+        userId: parsedUrl.searchParams.get('user_id'),
+        first: parsedUrl.searchParams.get('first'),
+        authorization: headers.get('authorization'),
+      });
+      if (headers.get('authorization') === 'Bearer expired-token') {
+        return Response.json({ error: 'Unauthorized' }, { status: 401 });
+      }
+      assert.equal(headers.get('authorization'), 'Bearer new-access');
+      assert.equal(headers.get('client-id'), 'twitch-client-id');
+      return Response.json({
+        data: [
+          {
+            user_id: '2001',
+            user_login: 'alpha',
+            user_name: 'Alpha',
+            game_id: '509658',
+            game_name: 'Just Chatting',
+            title: 'Live now',
+            viewer_count: 1234,
+            started_at: '2026-12-28T20:00:00Z',
+            thumbnail_url: 'https://static-cdn.jtvnw.net/live_user_alpha-{width}x{height}.jpg',
+          },
+        ],
+        pagination: {},
       });
     }
     if (url.startsWith('https://api.twitch.tv/helix/channels/followed')) {
@@ -747,22 +794,34 @@ test('followed channels route lists channels and refreshes an expired token', as
   assert.equal(response.headers.get('cache-control'), 'no-store');
   const body = await response.json();
   assert.deepEqual(body, {
-    channels: [
+    live: [
       {
         id: '2001',
         login: 'alpha',
         displayName: 'Alpha',
-        followedAt: '2026-12-01T00:00:00Z',
+        title: 'Live now',
+        gameId: '509658',
+        gameName: 'Just Chatting',
+        viewerCount: 1234,
+        startedAt: '2026-12-28T20:00:00Z',
+        thumbnailUrl: 'https://static-cdn.jtvnw.net/live_user_alpha-{width}x{height}.jpg',
+        avatarUrl: 'https://static-cdn.jtvnw.net/alpha.png',
       },
+    ],
+    offline: [
       {
         id: '2002',
         login: 'beta',
         displayName: 'Beta',
         followedAt: '2026-12-02T00:00:00Z',
+        avatarUrl: 'https://static-cdn.jtvnw.net/beta.png',
       },
     ],
     total: 2,
   });
+  assert.equal(streamCalls.length, 2);
+  assert.equal(streamCalls[0].authorization, 'Bearer expired-token');
+  assert.equal(streamCalls[1].authorization, 'Bearer new-access');
   assert.equal(followedCalls.length, 3);
   assert.deepEqual(followedCalls[0], {
     after: null,
@@ -779,6 +838,11 @@ test('followed channels route lists channels and refreshes an expired token', as
     clientId: 'twitch-client-id',
   });
   assert.equal(followedCalls[2].after, 'next-page');
+  assert.equal(followedCalls[2].authorization, 'Bearer new-access');
+  assert.deepEqual(avatarCall, {
+    ids: ['2001', '2002'],
+    authorization: 'Bearer new-access',
+  });
 
   const updatedCookie = responseCookie(response, CLUTCH_SESSION_COOKIE);
   assert.ok(updatedCookie);
@@ -788,6 +852,71 @@ test('followed channels route lists channels and refreshes an expired token', as
     refreshToken: 'new-refresh',
     scopes: ['user:read:email', 'user:read:follows'],
   });
+});
+
+test('Twitch followed stream parsing sorts by viewers and keeps safe fields', () => {
+  const page = parseTwitchFollowedStreamPage({
+    data: [
+      {
+        user_id: '2001',
+        user_login: 'alpha',
+        user_name: 'Alpha',
+        game_id: '1',
+        game_name: 'Just Chatting',
+        title: '  Chatting  ',
+        viewer_count: 10,
+        started_at: '2026-12-28T20:00:00Z',
+        thumbnail_url: 'https://static-cdn.jtvnw.net/a-{width}x{height}.jpg',
+      },
+      {
+        user_id: '2002',
+        user_login: 'beta',
+        user_name: 'Beta',
+        game_name: 'Chess',
+        title: 'Big match',
+        viewer_count: '2500',
+        thumbnail_url: 'http://not-secure.example/thumb.jpg',
+      },
+      { user_id: 'bad id', user_login: 'skipped', user_name: 'Skipped' },
+    ],
+    pagination: { cursor: 'live-next' },
+  });
+  assert.equal(page.cursor, 'live-next');
+  assert.deepEqual(
+    page.streams.map((stream) => ({
+      id: stream.id,
+      login: stream.login,
+      viewerCount: stream.viewerCount,
+      gameName: stream.gameName,
+      title: stream.title,
+      thumbnailUrl: stream.thumbnailUrl,
+      startedAt: stream.startedAt,
+    })),
+    [
+      {
+        id: '2002',
+        login: 'beta',
+        viewerCount: 2500,
+        gameName: 'Chess',
+        title: 'Big match',
+        thumbnailUrl: null,
+        startedAt: null,
+      },
+      {
+        id: '2001',
+        login: 'alpha',
+        viewerCount: 10,
+        gameName: 'Just Chatting',
+        title: 'Chatting',
+        thumbnailUrl: 'https://static-cdn.jtvnw.net/a-{width}x{height}.jpg',
+        startedAt: '2026-12-28T20:00:00Z',
+      },
+    ],
+  );
+  assert.throws(
+    () => parseTwitchFollowedStreamPage({ data: null }),
+    (error) => error instanceof TwitchFollowsError && error.code === 'follows_response',
+  );
 });
 
 test('followed channels route asks old Twitch sessions to log in again', async () => {

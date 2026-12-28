@@ -11,7 +11,10 @@ import {
   TWITCH_FOLLOWS_SCOPE,
   TwitchFollowsError,
   fetchTwitchFollowedChannels,
+  fetchTwitchFollowedStreams,
+  fetchTwitchUserAvatars,
   type TwitchFollowedChannel,
+  type TwitchFollowedStream,
 } from '@/lib/server/twitch-follows';
 import {
   TwitchLoginError,
@@ -21,6 +24,65 @@ import {
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+
+interface FollowedStreamView extends TwitchFollowedStream {
+  avatarUrl: string | null;
+}
+
+interface FollowedChannelView extends TwitchFollowedChannel {
+  avatarUrl: string | null;
+}
+
+async function loadFollowing(
+  access: ClutchTwitchAccess,
+  clientId: string,
+  userId: string,
+): Promise<{ live: FollowedStreamView[]; offline: FollowedChannelView[] }> {
+  const [streams, channels] = await Promise.all([
+    fetchTwitchFollowedStreams({
+      accessToken: access.accessToken,
+      clientId,
+      userId,
+    }),
+    fetchTwitchFollowedChannels({
+      accessToken: access.accessToken,
+      clientId,
+      userId,
+    }),
+  ]);
+  const ids = [...new Set([...streams.map((stream) => stream.id), ...channels.map((channel) => channel.id)])];
+  let avatars = new Map<string, string>();
+  if (ids.length > 0) {
+    try {
+      avatars = await fetchTwitchUserAvatars({
+        accessToken: access.accessToken,
+        clientId,
+        userIds: ids,
+      });
+    } catch (error) {
+      if (
+        error instanceof TwitchFollowsError &&
+        (error.code === 'token_invalid' || error.code === 'scope_missing')
+      ) {
+        throw error;
+      }
+      // Profiles are optional; keep the channel list when only avatars fail.
+    }
+  }
+  const liveIds = new Set(streams.map((stream) => stream.id));
+  return {
+    live: streams.map((stream) => ({
+      ...stream,
+      avatarUrl: avatars.get(stream.id) ?? null,
+    })),
+    offline: channels
+      .filter((channel) => !liveIds.has(channel.id))
+      .map((channel) => ({
+        ...channel,
+        avatarUrl: avatars.get(channel.id) ?? null,
+      })),
+  };
+}
 
 function jsonResponse(
   body: unknown,
@@ -45,11 +107,7 @@ function jsonResponse(
 }
 
 function reconnectResponse(req: NextRequest, message: string): NextResponse {
-  return jsonResponse(
-    { error: message, code: 'reconnect_required' },
-    401,
-    req,
-  );
+  return jsonResponse({ error: message, code: 'reconnect_required' }, 401, req);
 }
 
 export async function GET(req: NextRequest) {
@@ -93,14 +151,13 @@ export async function GET(req: NextRequest) {
 
   let currentAccess: ClutchTwitchAccess = access;
   let updatedSessionToken: string | undefined;
-  let channels: TwitchFollowedChannel[] = [];
+  let following: { live: FollowedStreamView[]; offline: FollowedChannelView[] } = {
+    live: [],
+    offline: [],
+  };
   try {
     try {
-      channels = await fetchTwitchFollowedChannels({
-        accessToken: currentAccess.accessToken,
-        clientId: auth.clientId,
-        userId: session.user.id,
-      });
+      following = await loadFollowing(currentAccess, auth.clientId, session.user.id);
     } catch (error) {
       if (
         !(error instanceof TwitchFollowsError) ||
@@ -152,11 +209,7 @@ export async function GET(req: NextRequest) {
         Date.now(),
         currentAccess,
       );
-      channels = await fetchTwitchFollowedChannels({
-        accessToken: currentAccess.accessToken,
-        clientId: auth.clientId,
-        userId: session.user.id,
-      });
+      following = await loadFollowing(currentAccess, auth.clientId, session.user.id);
     }
   } catch (error) {
     const code = error instanceof TwitchFollowsError ? error.code : 'unexpected';
@@ -184,7 +237,11 @@ export async function GET(req: NextRequest) {
   }
 
   return jsonResponse(
-    { channels, total: channels.length },
+    {
+      live: following.live,
+      offline: following.offline,
+      total: following.live.length + following.offline.length,
+    },
     200,
     req,
     updatedSessionToken,
