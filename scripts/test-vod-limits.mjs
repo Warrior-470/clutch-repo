@@ -50,7 +50,7 @@ test('hosted VOD limits keep 40 MB for direct links and 500 MB for Twitch/HLS', 
 test('VOD dialog copy shows both hosted link limits', () => {
   assert.match(VOD_LINK_HELP, /HLS \(\.m3u8\) links can be up to 500 MB/);
   assert.match(VOD_LINK_HELP, /Direct MP4, MOV, M4V, WebM, or MKV links must be 40 MB or less/);
-  assert.match(VOD_RANGE_HELP, /Twitch VOD and HLS parts can be up to 60 minutes and 500 MB/);
+  assert.match(VOD_RANGE_HELP, /Twitch VOD and HLS parts can be up to 4 hours and 500 MB/);
   assert.match(VOD_RANGE_HELP, /Direct video links must be 40 MB or less/);
   assert.match(VOD_HOSTED_LIMIT_HINT, /HLS up to 500 MB/);
   assert.match(VOD_HOSTED_LIMIT_HINT, /direct video up to 40 MB/);

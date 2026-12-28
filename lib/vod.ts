@@ -1,4 +1,4 @@
-import { MAX_STREAM_SECONDS } from './types';
+import { MAX_STREAM_LIMIT_LABEL, MAX_STREAM_SECONDS } from './types';
 import { titleFromFileName } from './upload';
 
 export type VodSourceKind = 'twitch-vod' | 'direct';
@@ -292,7 +292,7 @@ export function normalizeVodRange(startValue: unknown, lengthValue: unknown): Vo
     return { ok: false, error: 'Use a length of at least 8 seconds.' };
   }
   if (lengthSeconds > MAX_VOD_SECONDS) {
-    return { ok: false, error: 'Use a length of 60 minutes or less.' };
+    return { ok: false, error: `Use a length of ${MAX_STREAM_LIMIT_LABEL} or less.` };
   }
   return { ok: true, range: { startSeconds, lengthSeconds } };
 }

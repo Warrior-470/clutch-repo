@@ -20,7 +20,11 @@ import {
   type VodLinkCheck,
   type VodRange,
 } from '@/lib/vod';
-import { MAX_STREAM_SECONDS, type UploadResponse } from '@/lib/types';
+import {
+  MAX_STREAM_LIMIT_LABEL,
+  MAX_STREAM_SECONDS,
+  type UploadResponse,
+} from '@/lib/types';
 import { MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, titleFromFileName } from '@/lib/upload';
 import { getFfmpegPath, getLiveFfmpegPath, probeMedia, UPLOADS_DIR } from './media';
 import { resolveTwitchVod, TwitchError, TWITCH_USER_AGENT } from './twitch';
@@ -259,7 +263,7 @@ interface HlsSource {
   playbackDuration: number;
 }
 
-const LONG_VOD_HINT = 'Enter a start time and a length of 60 minutes or less.';
+const LONG_VOD_HINT = `Enter a start time and a length of ${MAX_STREAM_LIMIT_LABEL} or less.`;
 
 async function resolveHlsSource(
   sourceUrl: string,

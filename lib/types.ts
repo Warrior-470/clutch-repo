@@ -160,4 +160,6 @@ export interface WordTimestamp {
 
 export const MIN_CLIP_SECONDS = 5;
 export const MAX_CLIP_SECONDS = 120;
-export const MAX_STREAM_SECONDS = 3600;
+const MAX_STREAM_HOURS = 4;
+export const MAX_STREAM_LIMIT_LABEL = `${MAX_STREAM_HOURS} hours`;
+export const MAX_STREAM_SECONDS = MAX_STREAM_HOURS * 3600;

@@ -16,7 +16,7 @@ import {
   type VodRange,
   type VodVariant,
 } from '@/lib/vod';
-import type { AnalysisResult, UploadResponse } from '@/lib/types';
+import { MAX_STREAM_LIMIT_LABEL, type AnalysisResult, type UploadResponse } from '@/lib/types';
 
 export interface VodResolveResult {
   kind: 'twitch-vod' | 'direct';
@@ -36,8 +36,7 @@ interface VodPlaylistEntry {
 
 /** Keeps each relay response small enough for the hosted Worker to return without memory errors. */
 const SEGMENT_BATCH_SIZE = 4;
-const TOO_LONG_MESSAGE =
-  'That VOD is longer than 60 minutes. Choose a start time and a length of 60 minutes or less.';
+const TOO_LONG_MESSAGE = `That VOD is longer than ${MAX_STREAM_LIMIT_LABEL}. Choose a start time and a length of ${MAX_STREAM_LIMIT_LABEL} or less.`;
 
 function abortError(): DOMException {
   return new DOMException('The request was cancelled.', 'AbortError');
@@ -346,7 +345,7 @@ async function downloadHlsVod(
       throw new Error('That VOD range has no video segments.');
     }
     selectedEntries = sliced.entries;
-    // Keep the downloaded span from passing the 60-minute limit when a range
+    // Keep the downloaded span from passing the VOD length limit when a range
     // starts or ends inside a longer HLS segment.
     let span = sliced.spanSeconds;
     if (span > MAX_VOD_SECONDS + 3) {
@@ -408,7 +407,7 @@ async function downloadHlsVod(
   const { analyzeHostedChunks, buildFmp4Clip, transmuxTsToMp4 } = await import(
     '@/lib/client/browser-media'
   );
-  // Analyze in small chunks so a 60-minute VOD does not decode all audio at once.
+  // Analyze in small chunks so a long VOD does not decode all audio at once.
   const CHUNK_SECONDS = 600;
   const groups: Array<{ startSeconds: number; duration: number; parts: Uint8Array[] }> = [];
   let groupStart = 0;

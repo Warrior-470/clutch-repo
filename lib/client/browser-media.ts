@@ -29,6 +29,7 @@ import {
   RECORDER_TIMESLICE_MS,
   RECORDER_VIDEO_BITS_PER_SECOND,
 } from '@/lib/recorder';
+import { createSpeechClient } from '@/lib/client/speech-pace';
 import type { MuxModule } from 'mux.js';
 import {
   MAX_CLIP_SECONDS,
@@ -161,6 +162,58 @@ function makeMp4Box(type: string, ...bodies: Uint8Array[]): Uint8Array {
     offset += body.length;
   }
   return box;
+}
+
+const MAX_U32 = 0xffffffff;
+
+/** Version 0 boxes store durations as 32-bit values. Long videos need a version 1 box. */
+function copyFullBoxHeader(raw: Uint8Array, bodyStart: number, body: Uint8Array): void {
+  body[0] = 1;
+  body.set(raw.subarray(bodyStart + 1, bodyStart + 4), 1);
+}
+
+function upgradeMvhdToV1(raw: Uint8Array, bodyStart: number, duration: number): Uint8Array {
+  const creation = readU32(raw, bodyStart + 4);
+  const modification = readU32(raw, bodyStart + 8);
+  const timescale = readU32(raw, bodyStart + 12);
+  const body = new Uint8Array(112);
+  copyFullBoxHeader(raw, bodyStart, body);
+  writeU64(body, 4, creation);
+  writeU64(body, 12, modification);
+  writeU32(body, 20, timescale);
+  writeU64(body, 24, duration);
+  body.set(raw.subarray(bodyStart + 20), 32);
+  return makeMp4Box('mvhd', body);
+}
+
+function upgradeTkhdToV1(raw: Uint8Array, bodyStart: number, duration: number): Uint8Array {
+  const creation = readU32(raw, bodyStart + 4);
+  const modification = readU32(raw, bodyStart + 8);
+  const trackId = readU32(raw, bodyStart + 12);
+  const reserved = readU32(raw, bodyStart + 16);
+  const body = new Uint8Array(96);
+  copyFullBoxHeader(raw, bodyStart, body);
+  writeU64(body, 4, creation);
+  writeU64(body, 12, modification);
+  writeU32(body, 20, trackId);
+  writeU32(body, 24, reserved);
+  writeU64(body, 28, duration);
+  body.set(raw.subarray(bodyStart + 24), 36);
+  return makeMp4Box('tkhd', body);
+}
+
+function upgradeMdhdToV1(raw: Uint8Array, bodyStart: number, duration: number): Uint8Array {
+  const creation = readU32(raw, bodyStart + 4);
+  const modification = readU32(raw, bodyStart + 8);
+  const timescale = readU32(raw, bodyStart + 12);
+  const body = new Uint8Array(36);
+  copyFullBoxHeader(raw, bodyStart, body);
+  writeU64(body, 4, creation);
+  writeU64(body, 12, modification);
+  writeU32(body, 20, timescale);
+  writeU64(body, 24, duration);
+  body.set(raw.subarray(bodyStart + 20), 32);
+  return makeMp4Box('mdhd', body);
 }
 
 function packU32(...values: number[]): Uint8Array {
@@ -568,11 +621,13 @@ function rebuildMoov(info: Fmp4InitInfo, offsetsByTrack: Map<number, Fmp4TrackOf
         const localBody = trakChild.bodyStart - trakChild.start;
         if (version === 1) {
           writeU64(raw, localBody + 28, trackMovieDuration);
+          rebuiltTrak.push(raw);
+        } else if (trackMovieDuration > MAX_U32) {
+          rebuiltTrak.push(upgradeTkhdToV1(raw, localBody, trackMovieDuration));
         } else {
-          if (trackMovieDuration > 0xffffffff) throw new Error('Could not read the live stream video.');
           writeU32(raw, localBody + 20, trackMovieDuration);
+          rebuiltTrak.push(raw);
         }
-        rebuiltTrak.push(raw);
       } else if (trakChild.type === 'mdia') {
         const rebuiltMdia: Uint8Array[] = [];
         for (const mediaChild of scanMp4Boxes(rawTrak, trakChild.bodyStart, trakChild.end)) {
@@ -582,11 +637,13 @@ function rebuildMoov(info: Fmp4InitInfo, offsetsByTrack: Map<number, Fmp4TrackOf
             const localBody = mediaChild.bodyStart - mediaChild.start;
             if (version === 1) {
               writeU64(raw, localBody + 24, totalDuration);
+              rebuiltMdia.push(raw);
+            } else if (totalDuration > MAX_U32) {
+              rebuiltMdia.push(upgradeMdhdToV1(raw, localBody, totalDuration));
             } else {
-              if (totalDuration > 0xffffffff) throw new Error('Could not read the live stream video.');
               writeU32(raw, localBody + 16, totalDuration);
+              rebuiltMdia.push(raw);
             }
-            rebuiltMdia.push(raw);
           } else if (mediaChild.type === 'minf') {
             const rebuiltMinf: Uint8Array[] = [];
             for (const minfChild of scanMp4Boxes(rawTrak, mediaChild.bodyStart, mediaChild.end)) {
@@ -613,8 +670,10 @@ function rebuildMoov(info: Fmp4InitInfo, offsetsByTrack: Map<number, Fmp4TrackOf
     const version = mvhdRaw[8];
     if (version === 1) {
       writeU64(mvhdRaw, 8 + 24, movieDuration);
+    } else if (movieDuration > MAX_U32) {
+      const index = moovParts.indexOf(mvhdRaw);
+      if (index >= 0) moovParts[index] = upgradeMvhdToV1(mvhdRaw, 8, movieDuration);
     } else {
-      if (movieDuration > 0xffffffff) throw new Error('Could not read the live stream video.');
       writeU32(mvhdRaw, 8 + 16, movieDuration);
     }
   }
@@ -829,28 +888,18 @@ function waitForAudioDecode(data: ArrayBuffer): Promise<AudioBuffer | null> {
 /** Each speech request stays under the server's 30 MB audio limit. */
 const TRANSCRIBE_CHUNK_SECONDS = 600;
 
-async function transcribeWav(wav: Uint8Array): Promise<{
-  words?: WordTimestamp[];
-  configured?: boolean;
-  notice?: string;
-  error?: string;
-}> {
-  const response = await fetch('/api/transcribe', {
-    method: 'POST',
-    headers: { 'Content-Type': 'audio/wav' },
-    body: new Blob([wav as unknown as BlobPart], { type: 'audio/wav' }),
-    signal: AbortSignal.timeout(240_000),
-  });
-  let payload: { words?: WordTimestamp[]; configured?: boolean; notice?: string; error?: string } = {};
-  try {
-    payload = (await response.json()) as typeof payload;
-  } catch {
-    payload = {};
-  }
-  if (!response.ok) {
-    throw new Error(payload.error || `Speech-to-text failed (status ${response.status}).`);
-  }
-  return payload;
+// One shared client paces every speech request, so a 4-hour VOD (24 chunks)
+// stays under the 10-per-minute caller limit and retries after a 429.
+const speechClient = createSpeechClient();
+
+function speechFailureNotice(error: unknown, wordCount: number): string {
+  const message =
+    error instanceof Error && error.message
+      ? error.message
+      : 'speech-to-text failed for this clip.';
+  return wordCount >= 10
+    ? `Captions stop partway through: ${message} Clips keep the captions they have.`
+    : `Captions are off: ${message} Clips are ranked by loudness and energy instead.`;
 }
 
 /** Reads the duration and checks that a local file has a playable video track. */
@@ -956,7 +1005,7 @@ export async function analyzeHostedChunks(
     if (!speechOff) {
       try {
         const wav = encodeWav16kMono(decoded, 0, decoded.duration);
-        const result = await transcribeWav(wav);
+        const result = await speechClient.transcribe(wav);
         if (result.configured === false) {
           notice =
             result.notice ||
@@ -979,11 +1028,7 @@ export async function analyzeHostedChunks(
           collected.push(...valid);
         }
       } catch (error) {
-        notice = `Captions are off: ${
-          error instanceof Error && error.message
-            ? error.message
-            : 'speech-to-text failed for this clip.'
-        } Clips are ranked by loudness and energy instead.`;
+        notice = speechFailureNotice(error, collected.length);
         speechOff = true;
       }
     }
@@ -1000,8 +1045,8 @@ export async function analyzeHostedChunks(
   } else {
     energyData = fallbackEnergy(duration);
   }
-  const gotWords = !speechOff && collected.length >= 10;
-  if (anyDecoded && !speechOff && !gotWords) {
+  const gotWords = collected.length >= 10;
+  if (anyDecoded && !gotWords && !notice) {
     notice = 'No clear speech was found, so clips are ranked by loudness only and have no captions.';
   }
   const flatEnergy =
@@ -1047,7 +1092,14 @@ export async function analyzeHostedClip(
         const lengthSeconds = Math.min(TRANSCRIBE_CHUNK_SECONDS, duration - startSeconds);
         if (lengthSeconds <= 0) break;
         const wav = encodeWav16kMono(decoded, startSeconds, lengthSeconds);
-        const result = await transcribeWav(wav);
+        let result: Awaited<ReturnType<typeof speechClient.transcribe>>;
+        try {
+          result = await speechClient.transcribe(wav);
+        } catch (error) {
+          notice = speechFailureNotice(error, collected.length);
+          speechOff = true;
+          break;
+        }
         if (result.configured === false) {
           notice =
             result.notice ||
@@ -1070,12 +1122,10 @@ export async function analyzeHostedClip(
           }));
         collected.push(...valid);
       }
-      if (!speechOff) {
-        if (collected.length >= 10) {
-          words = collected;
-        } else {
-          notice = 'No clear speech was found, so clips are ranked by loudness only and have no captions.';
-        }
+      if (collected.length >= 10) {
+        words = collected;
+      } else if (!speechOff) {
+        notice = 'No clear speech was found, so clips are ranked by loudness only and have no captions.';
       }
     } catch (error) {
       notice = `Captions are off: ${

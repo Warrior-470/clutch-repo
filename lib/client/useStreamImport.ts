@@ -1,7 +1,13 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { MAX_STREAM_SECONDS, type AnalysisResult, type Moment, type StreamSource } from '@/lib/types';
+import {
+  MAX_STREAM_LIMIT_LABEL,
+  MAX_STREAM_SECONDS,
+  type AnalysisResult,
+  type Moment,
+  type StreamSource,
+} from '@/lib/types';
 import type { UploadUiState } from '@/lib/client/ui-state';
 import {
   MAX_BROWSER_UPLOAD_BYTES,
@@ -201,7 +207,9 @@ export function useStreamImport({
             throw new Error('That stream is too short. Use a clip of at least 8 seconds.');
           }
           if (probedDuration > MAX_STREAM_SECONDS) {
-            throw new Error('That stream is longer than 60 minutes. Split it and import each part.');
+            throw new Error(
+              `That stream is longer than ${MAX_STREAM_LIMIT_LABEL}. Split it and import each part.`,
+            );
           }
           setUploadState({ phase: 'analyzing', progress: 1, fileName: file.name, local: true });
           const analysis = await analyzeHostedClip(file, probedDuration);
@@ -344,7 +352,7 @@ export function useStreamImport({
           }
           if (probedDuration > MAX_STREAM_SECONDS + 3) {
             throw new Error(
-              'That VOD is longer than 60 minutes. Choose a start time and a length of 60 minutes or less.',
+              `That VOD is longer than ${MAX_STREAM_LIMIT_LABEL}. Choose a start time and a length of ${MAX_STREAM_LIMIT_LABEL} or less.`,
             );
           }
           setUploadState({

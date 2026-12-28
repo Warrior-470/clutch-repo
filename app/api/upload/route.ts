@@ -16,7 +16,11 @@ import {
   pruneUploads,
   readUpload,
 } from '@/lib/server/uploads';
-import { MAX_STREAM_SECONDS, type UploadResponse } from '@/lib/types';
+import {
+  MAX_STREAM_LIMIT_LABEL,
+  MAX_STREAM_SECONDS,
+  type UploadResponse,
+} from '@/lib/types';
 import {
   getUploadExtension,
   isUploadId,
@@ -120,7 +124,10 @@ export async function POST(req: NextRequest) {
     }
     if (info.duration > MAX_STREAM_SECONDS) {
       await discardUploadFiles(id);
-      return jsonError('That stream is longer than 60 minutes. Split it and import each part.', 422);
+      return jsonError(
+        `That stream is longer than ${MAX_STREAM_LIMIT_LABEL}. Split it and import each part.`,
+        422,
+      );
     }
 
     const title = titleFromFileName(base);

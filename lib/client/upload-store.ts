@@ -9,7 +9,7 @@ import {
 } from '@/lib/client/idb-store';
 
 const MAX_SAVED_UPLOADS = 4;
-/** Matches the hosted VOD import cap so a full 60-minute VOD can be kept. */
+/** Matches the hosted VOD import cap so a full imported VOD can be kept. */
 const MAX_SAVED_UPLOAD_BYTES = 500 * 1024 * 1024;
 
 const DB_NAME = 'clutch-uploads';

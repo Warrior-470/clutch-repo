@@ -6,6 +6,7 @@ import {
   MAX_VOD_SECONDS,
   normalizeVodRange,
 } from '@/lib/vod';
+import { MAX_STREAM_LIMIT_LABEL } from '@/lib/types';
 import { resolveTwitchVod, TwitchError } from '@/lib/server/twitch';
 import { assertAllowedVodUrl, VodError } from '@/lib/server/vod';
 import { isWorkersRuntime } from '@/lib/server/runtime';
@@ -74,7 +75,7 @@ export async function POST(req: NextRequest) {
       if (vod.durationSeconds > MAX_VOD_SECONDS && !requestedRange) {
         return respond(
           jsonError(
-            `That Twitch VOD is ${formatVodDuration(vod.durationSeconds)} long. Enter a start time and a length of 60 minutes or less.`,
+            `That Twitch VOD is ${formatVodDuration(vod.durationSeconds)} long. Enter a start time and a length of ${MAX_STREAM_LIMIT_LABEL} or less.`,
             422,
           ),
         );
